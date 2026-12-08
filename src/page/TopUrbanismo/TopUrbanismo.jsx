@@ -986,7 +986,7 @@ function TopUrbanismo() {
                       checked={sectoresSeleccionados.includes(sec)}
                       onChange={() => handleSectoresChange(sec)}
                     />
-                    <span>{sec === "Todos" ? "Todas" : sec}</span>
+                    <span className="notranslate" translate="no">{sec === "Todos" ? "Todas" : sec}</span>
                   </label>
                 ))}
               </DropdownFilter>
@@ -1029,7 +1029,7 @@ function TopUrbanismo() {
                         checked={urbanismosSeleccionados.includes(urbanismo)}
                         onChange={() => handleToggleGeneric(setUrbanismosSeleccionados, urbanismo, "Todos")}
                       />
-                      <span>{urbanismo}</span>
+                      <span className="notranslate" translate="no">{urbanismo}</span>
                     </label>
                   ))}
               </DropdownFilter>
@@ -1404,7 +1404,7 @@ function UrbanismoList({ urbanismos }) {
               <SectorRankBadge rank={index + 1} />
 
               <div className="sector-card-header-main">
-                <h4 className="sector-card-title" title={urbanismo.urbanismo}>
+                <h4 className="sector-card-title notranslate" translate="no" title={urbanismo.urbanismo}>
                   {urbanismo.urbanismo}
                 </h4>
                 <div className="sector-progress-track">
@@ -1463,7 +1463,7 @@ function UrbanismoList({ urbanismos }) {
                     return (
                       <article key={idx} className="cliente-card">
                         <div className="cliente-header">
-                          <div className="cliente-nombre" title={cliente.client_name}>
+                          <div className="cliente-nombre notranslate" translate="no" title={cliente.client_name}>
                             {cliente.client_name || "Sin nombre"}
                           </div>
 
@@ -1479,7 +1479,7 @@ function UrbanismoList({ urbanismos }) {
                         <div className="cliente-body">
                           <div className="cliente-row">
                             <span className="cliente-label">Sector</span>
-                            <span className="cliente-value">{cliente.sector_name || "N/A"}</span>
+                            <span className="cliente-value notranslate" translate="no">{cliente.sector_name || "N/A"}</span>
                           </div>
 
                           <div className="cliente-row">
@@ -1505,7 +1505,7 @@ function UrbanismoList({ urbanismos }) {
 
                           <div className="cliente-row cliente-row-direccion">
                             <span className="cliente-label">Dir</span>
-                            <span className="cliente-value">{cliente.address || "N/A"}</span>
+                            <span className="cliente-value notranslate" translate="no">{cliente.address || "N/A"}</span>
                           </div>
                         </div>
                       </article>
