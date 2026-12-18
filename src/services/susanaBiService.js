@@ -7,6 +7,7 @@
  */
 
 import { fetchBankMovements, BANK_ASSOCIATED_ID_MAP } from '../Componentes/Chatbot/bankMovementService.js';
+import { matchBankName } from './biQueryService.js';
 
 const SISPROT_PUBLIC_BASE = 'https://api.sisprotgf.com/api/public';
 const NETWORK_HEALTH_WEBHOOK =
@@ -251,7 +252,7 @@ export const fetchPaymentReconciliationMetrics = async ({ startDate, endDate, ba
 
     const payments = (pcRes.items || []).filter(p => {
         if (!bank) return true;
-        return normalizeText(p.bank_name || '').includes(normalizeText(bank));
+        return matchBankName(p.bank_name, bank);
     });
 
     let totalUsd = 0;
