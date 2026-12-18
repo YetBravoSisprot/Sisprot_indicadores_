@@ -115,10 +115,11 @@ const Chatbot = () => {
         if (path.includes("admin")) {
             return [
                 "📊 Resume los principales KPIs",
+                "💳 Adopción de pago automático",
+                "⚖️ Conciliación y fricción de pagos",
+                "📡 Salud general de la red",
                 "🏦 Cuentas recaudadoras y movimientos",
-                "🏛️ Plan de bancos y segregación",
-                "💰 ¿Cuál es el ARPU actual?",
-                "👥 ¿Cuántos clientes activos tenemos?"
+                "👥 ¿Cuántos clientes activos pymes tenemos?"
             ];
         }
         if (path.includes("ventasglobales")) {
@@ -140,9 +141,10 @@ const Chatbot = () => {
         if (path.includes("indicadores")) {
             return [
                 "🛡️ ¿Cuál es la salud de la cartera?",
-                "💸 ¿Cuánto dinero tenemos pendiente de recuperar?",
-                "📉 ¿Cuál es la fuga de capital por cancelaciones?",
-                "❓ ¿Qué diferencia hay entre suspendidos y cancelados?"
+                "📡 Salud general de la red",
+                "💳 Adopción de pago automático",
+                "⚖️ Conciliación y fricción de pagos",
+                "💸 ¿Cuánto dinero tenemos pendiente de recuperar?"
             ];
         }
         if (path.includes("topurbanismo")) {
@@ -155,9 +157,9 @@ const Chatbot = () => {
         }
         return [
             "📊 Resume los principales KPIs",
-            "🏦 Cuentas recaudadoras",
-            "🏛️ Plan de bancos y segregación",
-            "💸 ¿Cuánto dinero tenemos pendiente de recuperar?"
+            "💳 Adopción de pago automático",
+            "⚖️ Conciliación y fricción de pagos",
+            "📡 Salud general de la red"
         ];
     };
 
