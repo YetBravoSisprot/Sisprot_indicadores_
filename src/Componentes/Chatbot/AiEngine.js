@@ -1032,7 +1032,11 @@ export const parseQueryLocally = (rawQuery, history = [], currentPage = "", user
         };
     }
 
-    // 10.5 Detección de Plan de Bancos / Matriz de Segregación
+    // 10.5 Detección de Plan de Bancos / Matriz de Segregación (incluye consultas por divisas, desincorporación o cuentas por banco)
+    const isAskingAccountCatalog =
+        (q.includes("que cuentas") || q.includes("cuales cuentas") || q.includes("cuantas cuentas") || q.includes("para que sirve la cuenta") || q.includes("uso de las cuentas")) &&
+        !q.includes("cuanto") && !q.includes("ingreso") && !q.includes("cobro") && !q.includes("movimiento") && !q.includes("recaud");
+
     if (
         q.includes("plan de banco") ||
         q.includes("plan de bancos") ||
@@ -1044,11 +1048,17 @@ export const parseQueryLocally = (rawQuery, history = [], currentPage = "", user
         q.includes("todas las cuentas bancarias") ||
         q.includes("catalogo de bancos") ||
         q.includes("cuantas cuentas bancarias") ||
-        q.includes("matriz de bancos")
+        q.includes("matriz de bancos") ||
+        q.includes("cuentas en dolares") ||
+        q.includes("cuentas en divisas") ||
+        q.includes("cuentas usd") ||
+        q.includes("desincorporar") ||
+        isAskingAccountCatalog
     ) {
+        const { bank: planBank } = detectBankFromQuery(q);
         return {
             intent: 'PLAN_DE_BANCOS',
-            parameters: {},
+            parameters: { banco: planBank || null },
             message: "Consultando el Plan de Bancos y la matriz de segregación SGF..."
         };
     }
@@ -1278,6 +1288,128 @@ INTENCIONES DISPONIBLES:
         console.warn("Excepción al consultar Gemini. Activando NLU local determinístico:", err.message);
         return parseQueryLocally(query, history, currentPage, userName);
     }
+};
+
+// Limpieza final de seguridad para evitar filtrar nombres de APIs, rutas o sistemas internos al usuario
+const sanitizeChronosText = (text) => {
+    if (!text) return '';
+    return String(text)
+        .replace(/\s*\(fuente:\s*[^)]*\)/gi, '')
+        .replace(/\s*\(`?(?:payment_company|validation\/logs|clients\/payment_methods)`?\)/gi, '')
+        .replace(/`?(?:clients\/payment_methods|payment_company|validation\/logs)`?/gi, 'sistema de pagos')
+        .replace(/\bTaurus ERP\b|\bTaurus\b/gi, 'el sistema administrativo')
+        .replace(/\bMotor Zabbix\b|\bZabbix\b/gi, 'el monitoreo de red')
+        .replace(/\bAPI\b/g, 'conexión en línea');
+};
+
+// Narrador conversacional: convierte cifras verificadas en respuestas naturales estilo ChatGPT/Claude
+const narrateWithAI = async (userQuery, userName, computedFacts, fallbackText, history = [], { preserveMarkdownTable = false } = {}) => {
+    const cleanFallback = sanitizeChronosText(fallbackText);
+    const apiKey = process.env.REACT_APP_GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'TU_API_KEY_AQUI') return cleanFallback;
+
+    try {
+        const recentHistory = (history || []).slice(-4).map(msg => ({
+            role: msg.sender === 'bot' ? 'model' : 'user',
+            parts: [{ text: (msg.text || '(Tarjeta de datos)').slice(0, 600) }]
+        }));
+
+        const systemPrompt = `Eres Chronos, el asistente inteligente de Inteligencia de Negocios de Sisprot Global Fiber.
+Hablas con ${userName || 'el usuario'} como un colega analista cercano, claro y muy capaz (estilo ChatGPT o Claude).
+
+REGLAS CRÍTICAS DE ESTILO Y PRECISIÓN:
+1. RESPUESTA HUMANA Y DIRECTA: Responde exactamente a lo que te preguntaron con naturalidad, sin introducciones robóticas ni frases repetitivas ("Aquí tienes el indicador de..."). Varía tu redacción y ve directo al punto.
+2. CERO INVENCIÓN: Usa ÚNICAMENTE los números y hechos de DATOS_VERIFICADOS. No inventes ni modifiques ninguna cifra.
+3. PRIVACIDAD INTERNA ABSOLUTA: NUNCA menciones nombres de endpoints, rutas de código, APIs, webhooks, tablas ni nombres técnicos internos (prohibido decir: payment_company, validation/logs, clients/payment_methods, Taurus, Zabbix, n8n, is_used, JSON, HTTP). Si necesitas citar origen, usa lenguaje natural ("en el registro de pagos", "en el portal de clientes", "en el monitoreo de red", "en los extractos bancarios").
+4. INSIGHT EJECUTIVO: Aporta 1 breve lectura o recomendación práctica basada en los datos (ej: tasa de suspensión, riesgo de fricción, impacto de caída o regla bancaria) cuando agregue valor, sin ser verboso.
+5. FORMATO LIMPIO: Usa negritas y viñetas breves en Markdown legible.${preserveMarkdownTable ? ' Si DATOS_VERIFICADOS incluye una tabla resumen importante, puedes conservar una versión limpia y compacta de la tabla.' : ''}`;
+
+        const promptUser = `PREGUNTA DEL USUARIO: "${userQuery}"
+
+DATOS_VERIFICADOS:
+${JSON.stringify(computedFacts, null, 2)}
+
+Redacta ahora la respuesta conversacional en español para ${userName || 'el usuario'}:`;
+
+        const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+        for (const modelName of geminiModels) {
+            const controller = new AbortController();
+            const tid = setTimeout(() => controller.abort(), 9000);
+            try {
+                const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                        systemInstruction: { parts: [{ text: systemPrompt }] },
+                        contents: [...recentHistory, { role: 'user', parts: [{ text: promptUser }] }],
+                        generationConfig: { temperature: 0.45 }
+                    })
+                });
+                clearTimeout(tid);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+                    if (text && text.length > 20) return sanitizeChronosText(text);
+                }
+            } catch (_) {
+                clearTimeout(tid);
+            }
+        }
+    } catch (_) {}
+    return cleanFallback;
+};
+
+// Fallback inteligente para preguntas abiertas, seguimiento conversacional o dudas de negocio
+const conversationalFallbackWithAI = async (userQuery, userName, history = [], clientes = [], currentPage = '') => {
+    const apiKey = process.env.REACT_APP_GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'TU_API_KEY_AQUI') return null;
+
+    try {
+        const activeCount = Array.isArray(clientes) ? clientes.filter(c => c.status_name === 'Activo').length : 0;
+        const suspendCount = Array.isArray(clientes) ? clientes.filter(c => c.status_name === 'Suspendido').length : 0;
+        const recentHistory = (history || []).slice(-6).map(msg => ({
+            role: msg.sender === 'bot' ? 'model' : 'user',
+            parts: [{ text: (msg.text || '(Tarjeta de métricas)').slice(0, 700) }]
+        }));
+
+        const cuentasResumen = PLAN_DE_BANCOS.map(c => `${c.banco} ...${c.ultimos4} (${c.moneda}, ${c.rol}, ${c.estado})`).join('; ');
+        const systemPrompt = `Eres Chronos, asistente inteligente de BI y finanzas de Sisprot Global Fiber (ISP en Venezuela).
+Hablas con ${userName || 'el usuario'} de forma natural, empática y experta, como ChatGPT o Claude.
+Contexto actual de la vista: ${currentPage || 'Panel BI'}. Cartera cargada: ${Array.isArray(clientes) ? clientes.length : 0} contratos (${activeCount} activos, ${suspendCount} suspendidos).
+Resumen Plan de Bancos SGF V6 (${PLAN_DE_BANCOS.length} cuentas): ${cuentasResumen}.
+
+REGLAS:
+1. Responde preguntas de seguimiento, interpretación de métricas, recomendaciones estratégicas o dudas operativas de forma natural y concreta.
+2. Si el usuario pregunta un dato numérico exacto que NO tienes en el historial ni en este contexto, indícale amablemente cómo pedírtelo (por ejemplo: "conciliación de hoy", "adopción de pago automático", "salud de la red", "clientes activos pymes" o "ingresos del BNC ayer") sin inventar cifras.
+3. PROHIBIDO mencionar endpoints, APIs, tablas o sistemas internos técnicos (payment_company, validation/logs, payment_methods, Taurus, Zabbix, n8n).`;
+
+        for (const modelName of ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+            const controller = new AbortController();
+            const tid = setTimeout(() => controller.abort(), 9000);
+            try {
+                const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                        systemInstruction: { parts: [{ text: systemPrompt }] },
+                        contents: [...recentHistory, { role: 'user', parts: [{ text: userQuery }] }],
+                        generationConfig: { temperature: 0.5 }
+                    })
+                });
+                clearTimeout(tid);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+                    if (text && text.length > 10) return sanitizeChronosText(text);
+                }
+            } catch (_) {
+                clearTimeout(tid);
+            }
+        }
+    } catch (_) {}
+    return null;
 };
 
 
@@ -3450,7 +3582,19 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         eDate = nowLocal.toLocaleDateString('en-CA');
                     }
 
-                    const { payments } = await fetchBankPayments(null, null, sDate, eDate);
+                    const [payRes, movRes] = await Promise.allSettled([
+                        fetchBankPayments(null, null, sDate, eDate),
+                        getBankMovementsSummary(sDate, eDate)
+                    ]);
+                    const payments = payRes.status === 'fulfilled' ? payRes.value.payments : [];
+                    const movSummary = movRes.status === 'fulfilled' ? movRes.value : null;
+
+                    const movByLast4 = {};
+                    if (movSummary?.byAccount) {
+                        movSummary.byAccount.forEach(a => {
+                            movByLast4[String(a.last4)] = a;
+                        });
+                    }
 
                     // Agrupar cobros registrados por banco
                     const bankTotals = {};
@@ -3487,27 +3631,33 @@ export const processQuery = async (message, data, history = [], userName = "", c
                     const banplusData = bankTotals['BANPLUS'] || { usd: 0, bs: 0, count: 0 };
                     const caribeData = bankTotals['BANCARIBE'] || { usd: 0, bs: 0, count: 0 };
 
-                    let responseText = '';
-                    if (!hasExplicitDate) {
-                        responseText = `**${userName}**, según el **Plan de Bancos SGF V6** y la matriz de segregación de tesorería, estas son las **cuentas recaudadoras oficiales** autorizadas para cobro a clientes y su recaudación acumulada del **mes en curso (${startLabel} al ${endLabel})**:\n\n`;
-                    } else {
-                        responseText = `**${userName}**, según el **Plan de Bancos SGF V6** y la matriz de segregación de tesorería, estas son las **cuentas recaudadoras oficiales** autorizadas para cobro a clientes y sus movimientos registrados ${labelPeriodo}:\n\n`;
-                    }
+                    const fmtMovBs = (l4) => {
+                        const m = movByLast4[l4];
+                        if (!m) return 'Sin extracto aún';
+                        return `Bs ${m.incomeBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${m.incomeCount} movs)`;
+                    };
 
-                    responseText += `| Banco | Cuenta | Código V6 | Rol Autorizado | Recaudación USD | Recaudación Bs | Pagos | Saldo Disp. |\n`;
-                    responseText += `| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |\n`;
-                    responseText += `| 🏦 **BNC** | \`...3732\` | \`1.1.01.02.001\` | **Recaudadora Principal Clientes** (Mensualidades/Prorrateos) | **$${formatUSD(bncData.usd)}** | Bs ${bncData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${bncData.count} | ⏳ *En integración API* |\n`;
-                    responseText += `| 🏦 **Provincial** | \`...4588\` | \`1.1.01.02.008\` | **Recaudadora Clientes** (Cobranza recurrente) | **$${formatUSD(provData.usd)}** | Bs ${provData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${provData.count} | ⏳ *En integración API* |\n`;
-                    responseText += `| 🏦 **Banplus** | \`...6895\` | \`1.1.01.02.004\` | **Recaudadora Clientes** (Cobranza recurrente) | **$${formatUSD(banplusData.usd)}** | Bs ${banplusData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${banplusData.count} | ⏳ *En integración API* |\n`;
-                    responseText += `| 💳 **BNC (Taquilla)** | \`...2731\` | \`1.1.01.02.002\` | **Híbrida: POS y Débito Inmediato** (Taquilla y débito) | *(Ver cobros POS)* | — | — | ⏳ *En integración API* |\n`;
-                    responseText += `| 🌐 **Bancaribe** | \`...9957\` | \`1.1.01.02.009\` | **Híbrida: Cobro Instalaciones** (Contratos nuevos) | **$${formatUSD(caribeData.usd)}** | Bs ${caribeData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${caribeData.count} | ⏳ *En integración API* |\n`;
-                    responseText += `| 🏆 **TOTAL REGISTRADO** | **Cuentas Recaudadoras** | **SGF V6** | **Cobranza Consolidada** | **$${formatUSD(totalUsd)}** | **Bs ${totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** | **${totalPagos}** | **—** |\n\n`;
+                    let fallbackRec = `Las **5 cuentas recaudadoras autorizadas** según el Plan de Bancos SGF V6 registran ${labelPeriodo} un total de **$${formatUSD(totalUsd)} USD** (**${totalPagos}** cobros confirmados):\n\n`;
+                    fallbackRec += `| Banco | Cuenta | Rol | Cobros USD | Cobros Bs | Acreditado en Extracto |\n`;
+                    fallbackRec += `| :--- | :---: | :--- | :---: | :---: | :---: |\n`;
+                    fallbackRec += `| 🏦 **BNC** | \`...3732\` | Recaudadora Principal | **$${formatUSD(bncData.usd)}** | Bs ${bncData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${fmtMovBs('3732')} |\n`;
+                    fallbackRec += `| 💳 **BNC Taquilla** | \`...2731\` | Híbrida POS / Débito | *(Incluido en BNC)* | — | ${fmtMovBs('2731')} |\n`;
+                    fallbackRec += `| 🏦 **Provincial** | \`...4588\` | Recaudadora Clientes | **$${formatUSD(provData.usd)}** | Bs ${provData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${fmtMovBs('4588')} |\n`;
+                    fallbackRec += `| 🏦 **Banplus** | \`...6895\` | Recaudadora Clientes | **$${formatUSD(banplusData.usd)}** | Bs ${banplusData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${fmtMovBs('6895')} |\n`;
+                    fallbackRec += `| 🌐 **Bancaribe** | \`...9957\` | Híbrida Instalaciones | **$${formatUSD(caribeData.usd)}** | Bs ${caribeData.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${fmtMovBs('9957')} |\n\n`;
+                    fallbackRec += `Recuerda que **BNC ...9469** (Nómina) y **BDV ...9572** (Tributos) tienen estrictamente prohibido recibir cobros de clientes.`;
 
-                    responseText += `ℹ️ **Directrices de Tesorería y Estado de Saldos:**\n`;
-                    responseText += `- 🔌 **Saldos en tiempo real**: Se encuentra en desarrollo la integración API directa con **BNC, Banco Provincial, Bancaribe y Banplus** para sincronizar saldos en línea directamente de las entidades bancarias.\n`;
-                    responseText += `- 📑 **Extractos Bancarios de Tesorería**: Para ver los movimientos oficiales registrados (Ingresos, Egresos y Flujo Neto de cada cuenta), pregúntame: **"ingresos y egresos de los bancos"** o **"movimientos bancarios de este mes"**.\n`;
-                    responseText += `- 🏛️ **Matriz Completa SGF**: Para ver las 24 cuentas (recaudadoras, nómina, tributos, divisas USD y cuentas a desincorporar), pregúntame: **"plan de bancos"**.\n`;
-                    responseText += `- 🚫 **Segregación Estricta**: La cuenta de Nómina (**BNC 9469**) y la cuenta de Impuestos (**BDV 9572**) tienen **estrictamente prohibido** recibir cobros de clientes.`;
+                    const responseText = await narrateWithAI(message, userName, {
+                        periodo: `${sDate} al ${eDate}`,
+                        totalUsd,
+                        totalBs,
+                        totalPagos,
+                        bncPrincipal3732: { ...bncData, movimientosBs: movByLast4['3732']?.incomeBs || 0 },
+                        bncPos2731: { movimientosBs: movByLast4['2731']?.incomeBs || 0, movimientos: movByLast4['2731']?.incomeCount || 0 },
+                        provincial4588: { ...provData, movimientosBs: movByLast4['4588']?.incomeBs || 0 },
+                        banplus6895: { ...banplusData, movimientosBs: movByLast4['6895']?.incomeBs || 0 },
+                        bancaribe9957: { ...caribeData, movimientosBs: movByLast4['9957']?.incomeBs || 0 }
+                    }, fallbackRec, history, { preserveMarkdownTable: true });
 
                     const stats = [
                         { label: '💰 Total Recaudado', value: `$${formatUSD(totalUsd)} USD`, color: '#2ecc71' },
@@ -3574,36 +3724,41 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         }
                     }
 
-                    let responseText = '';
-                    if (!hasExplicitDate) {
-                        responseText = `**${userName}**, como no especificaste una fecha o período, te presento el **balance consolidado del mes en curso** (del **${startLabel}** al **${endLabel}**) en los extractos bancarios de Tesorería:\n\n`;
-                    } else {
-                        responseText = `**${userName}**, este es el **Reporte Consolidado de Movimientos Bancarios (Extractos)** registrado ${labelPeriodo} en los extractos oficiales de Tesorería:\n\n`;
-                    }
-
-                    responseText += `| Banco | Cuenta | Rol SGF | Ingresos (Bs.) | Egresos (Bs.) | Flujo Neto (Bs.) | Operaciones (Ing/Egr) | Pendientes |\n`;
-                    responseText += `| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |\n`;
+                    let fallbackMov = `Resumen de extractos bancarios ${labelPeriodo}:\n\n`;
+                    fallbackMov += `| Banco | Cuenta | Ingresos (Bs.) | Egresos (Bs.) | Flujo Neto (Bs.) | Ops | Por identificar |\n`;
+                    fallbackMov += `| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n`;
 
                     summary.byAccount.forEach(acc => {
                         const netAccount = acc.incomeBs - acc.expenseBs;
                         const netSign = netAccount >= 0 ? '+' : '';
-                        const opsDetail = `${acc.totalTransactions} (${acc.incomeCount} 📥 / ${acc.expenseCount} 📤)`;
-                        responseText += `| 🏦 **${acc.banco}** | \`...${acc.last4}\` | ${acc.rol} | Bs ${acc.incomeBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | Bs ${acc.expenseBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | **${netSign}Bs ${netAccount.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** | ${opsDetail} | ${acc.unusedCount > 0 ? `⚠️ **${acc.unusedCount}**` : '0'} |\n`;
+                        const opsDetail = `${acc.totalTransactions} (${acc.incomeCount}↓ / ${acc.expenseCount}↑)`;
+                        fallbackMov += `| **${acc.banco}** | \`...${acc.last4}\` | Bs ${acc.incomeBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | Bs ${acc.expenseBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | **${netSign}Bs ${netAccount.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** | ${opsDetail} | ${acc.unusedCount > 0 ? `⚠️ **${acc.unusedCount}**` : '0'} |\n`;
                     });
 
                     const netSignTotal = summary.netFlowBs >= 0 ? '+' : '';
-                    const totalOpsDetail = `${summary.totalMovements} (${summary.totalIncomeCount} 📥 / ${summary.totalExpenseCount} 📤)`;
-                    responseText += `| 🏆 **TOTAL GENERAL** | **Todas** | **Consolidado** | **Bs ${summary.totalIncomeBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** | **Bs ${summary.totalExpenseBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** | **${netSignTotal}Bs ${summary.netFlowBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** | **${totalOpsDetail}** | **${summary.totalUnusedCount}** |\n\n`;
+                    fallbackMov += `\n- **Ingresos totales:** Bs ${summary.totalIncomeBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${summary.totalIncomeCount} movimientos)\n`;
+                    fallbackMov += `- **Egresos totales:** Bs ${summary.totalExpenseBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${summary.totalExpenseCount} movimientos)\n`;
+                    fallbackMov += `- **Flujo neto:** **${netSignTotal}Bs ${summary.netFlowBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**\n`;
+                    fallbackMov += `- **Depósitos pendientes por identificar:** **${summary.totalUnusedCount}** por aplicar a la cuenta transitoria \`2.1.04.01.004\`.`;
 
-                    responseText += `📊 **Resumen Financiero y Contable:**\n`;
-                    responseText += `- 📥 **Ingresos Totales en Bancos:** **Bs ${summary.totalIncomeBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** (${summary.totalIncomeCount.toLocaleString('es-VE')} movimientos de ingreso)\n`;
-                    responseText += `- 📤 **Egresos Totales en Bancos:** **Bs ${summary.totalExpenseBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** (${summary.totalExpenseCount.toLocaleString('es-VE')} movimientos de egreso / pagos / comisiones)\n`;
-                    responseText += `- ⚖️ **Flujo Neto Bancario:** **${netSignTotal}Bs ${summary.netFlowBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**\n`;
-                    responseText += `- 🔍 **Depósitos Pendientes por Identificar (Momento 1):** **${summary.totalUnusedCount} depósitos** (\`is_used: false\`) por aplicar contablemente a la cuenta transitoria \`2.1.04.01.004\`.\n\n`;
-
-                    if (!hasExplicitDate) {
-                        responseText += `💡 *Si deseas consultar otra fecha o período puntual (ej: "ingresos de hoy", "movimientos de ayer", "la semana pasada" o un día específico), solo indícamelo.*`;
-                    }
+                    const responseText = await narrateWithAI(message, userName, {
+                        periodo: `${sDate} al ${eDate}`,
+                        resumen: {
+                            totalIngresosBs: summary.totalIncomeBs,
+                            totalEgresosBs: summary.totalExpenseBs,
+                            flujoNetoBs: summary.netFlowBs,
+                            totalMovimientos: summary.totalMovements,
+                            pendientesPorIdentificar: summary.totalUnusedCount
+                        },
+                        cuentas: summary.byAccount.map(a => ({
+                            banco: a.banco,
+                            last4: a.last4,
+                            rol: a.rol,
+                            ingresosBs: a.incomeBs,
+                            egresosBs: a.expenseBs,
+                            pendientes: a.unusedCount
+                        }))
+                    }, fallbackMov, history, { preserveMarkdownTable: true });
 
                     const stats = [
                         { label: '📥 Ingresos Totales', value: `Bs ${summary.totalIncomeBs.toLocaleString('es-VE', { maximumFractionDigits: 0 })} (${summary.totalIncomeCount} movs)`, color: '#2ecc71' },
@@ -3633,54 +3788,83 @@ export const processQuery = async (message, data, history = [], userName = "", c
             }
 
             case 'PLAN_DE_BANCOS': {
-                const recaudadoras = getCuentasRecaudadoras();
-                const pagadoras = getCuentasPagadoras();
+                const qPlan = normalizeText(message);
+                const recaudadoras = PLAN_DE_BANCOS.filter(c => c.esRecaudadora && !c.esHibrida && c.estado === 'Activa');
+                const hibridas = PLAN_DE_BANCOS.filter(c => c.esHibrida && c.estado === 'Activa');
+                const pagadoras = PLAN_DE_BANCOS.filter(c => c.esPagadora && !c.esHibrida && c.estado === 'Activa');
                 const divisas = getCuentasDivisas();
+                const desincorporar = PLAN_DE_BANCOS.filter(c =>
+                    c.titularidad === 'Personal' ||
+                    normalizeText(c.estado).includes('desincorpor') ||
+                    normalizeText(c.estado).includes('inactiva') ||
+                    normalizeText(c.estado).includes('revision')
+                );
                 const totalCuentas = PLAN_DE_BANCOS.length;
+                const requestedBank = parameters?.banco || null;
 
-                let responseText = `**${userName}**, aquí tienes la **Matriz Maestra del Plan de Bancos SGF V6** y la estructura de segregación aprobada para **SISPROT GLOBAL FIBER C.A** (RIF J501260087):\n\n`;
+                let subTema = 'MATRIZ_COMPLETA';
+                let fallbackText = '';
+                let cardTitle = '🏛️ Matriz Plan de Bancos SGF V6';
+                let cardValue = `${totalCuentas} Cuentas Registradas`;
+                let cardSubtitle = 'SISPROT GLOBAL FIBER C.A · Segregación de Tesorería';
 
-                responseText += `### 1. 📥 Cuentas Recaudadoras en Bolívares (Cobro a Clientes)\n`;
-                responseText += `| Banco | N° Cuenta / Terminación | Código V6 | Rol / Función | Estado |\n`;
-                responseText += `| :--- | :---: | :---: | :--- | :---: |\n`;
-                responseText += `| **BNC** | \`0191-0199-1221-0010-3732\` (\`...3732\`) | \`1.1.01.02.001\` | Recaudadora Principal Clientes (Mensualidades) | ✅ Activa |\n`;
-                responseText += `| **Banco Provincial** | \`0108-0941-0101-0003-4588\` (\`...4588\`) | \`1.1.01.02.008\` | Recaudadora Clientes | ✅ Activa |\n`;
-                responseText += `| **Banplus** | \`0174-0101-1010-1430-6895\` (\`...6895\`) | \`1.1.01.02.004\` | Recaudadora Clientes | ✅ Activa |\n`;
-                responseText += `| **Banplus (2)** | \`0174-0101-1110-1430-6820\` (\`...6820\`) | \`1.1.01.02.005\` | Recaudadora Secundaria / Transitoria | ⚠️ En revisión |\n\n`;
+                if (requestedBank) {
+                    subTema = `CUENTAS_${requestedBank.toUpperCase()}`;
+                    const cuentasBanco = findCuentasByBanco(requestedBank);
+                    cardTitle = `🏦 Cuentas en ${requestedBank.toUpperCase()}`;
+                    cardValue = `${cuentasBanco.length} cuentas`;
+                    cardSubtitle = `Matriz SGF V6 · ${requestedBank.toUpperCase()}`;
+                    fallbackText = cuentasBanco.length > 0
+                        ? `En el Plan de Bancos SGF V6 tenemos **${cuentasBanco.length} cuentas** en **${requestedBank.toUpperCase()}**:\n\n` +
+                          cuentasBanco.map(c => `- **\`...${c.ultimos4}\`** (${c.moneda}) · **${c.rol}** — *${c.estado}*: ${c.usoOriginal || c.cuentaContableV6 || c.rol}${c.codigoContableV6 ? ` (V6 \`${c.codigoContableV6}\`)` : ''}. ${c.observaciones || ''}`).join('\n')
+                        : `No encontré cuentas registradas bajo **${requestedBank.toUpperCase()}** en el Plan de Bancos SGF V6.`;
+                } else if (qPlan.includes('dolar') || qPlan.includes('divisa') || qPlan.includes('usd')) {
+                    subTema = 'CUENTAS_DIVISAS_USD';
+                    cardTitle = '💵 Cuentas en Divisas USD';
+                    cardValue = `${divisas.length} cuentas USD`;
+                    fallbackText = `Contamos con **${divisas.length} cuentas en divisas (USD)** destinadas a custodia:\n\n` +
+                        divisas.map(c => `- **${c.banco}** \`...${c.ultimos4}\` (${c.estado}) — \`${c.codigoContableV6 || 'V6 en asignación'}\`: ${c.usoOriginal || c.observaciones || c.rol}`).join('\n');
+                } else if (qPlan.includes('desincorpor') || qPlan.includes('personal') || qPlan.includes('depurac')) {
+                    subTema = 'CUENTAS_DESINCORPORACION';
+                    cardTitle = '🧹 Depuración / Desincorporación C08';
+                    cardValue = `${desincorporar.length} cuentas`;
+                    fallbackText = `Tenemos **${desincorporar.length} cuentas** en revisión o proceso de desincorporación bajo la política C08 para evitar mezcla patrimonial:\n\n` +
+                        desincorporar.map(c => `- **${c.banco} \`...${c.ultimos4}\`** (${c.titularidad} · *${c.estado}*): ${c.observaciones || c.usoOriginal || c.rol}`).join('\n');
+                } else {
+                    fallbackText = `El **Plan de Bancos SGF V6** organiza **${totalCuentas} cuentas** de **SISPROT GLOBAL FIBER C.A** para separar estrictamente los cobros de clientes de los pagos operativos:\n\n` +
+                        `### 1. Recaudadoras e Híbridas en Bolívares (${recaudadoras.length} recaudadoras + ${hibridas.length} híbridas)\n` +
+                        `| Banco | Cuenta | Código V6 | Rol | Estado |\n| :--- | :---: | :---: | :--- | :---: |\n` +
+                        [...recaudadoras, ...hibridas].map(c => `| **${c.banco}** | \`...${c.ultimos4}\` | \`${c.codigoContableV6 || '—'}\` | ${c.usoOriginal || c.rol} | ${c.estado} |`).join('\n') +
+                        `\n\n### 2. Pagadoras Estrictas (${pagadoras.length} cuentas — Prohibido cobrar clientes)\n` +
+                        pagadoras.map(c => `- **${c.banco} \`...${c.ultimos4}\`** (\`${c.codigoContableV6 || 'S/C'}\`): ${c.usoOriginal || c.rol} — ${c.salidasPermitidas}`).join('\n') +
+                        `\n\n### 3. Divisas USD (${divisas.length} cuentas) y Depuración C08 (${desincorporar.length} cuentas)\n` +
+                        `- **Custodia USD:** ${divisas.map(c => `${c.banco} (\`...${c.ultimos4}\`)`).join(', ')}.\n` +
+                        `- **En revisión / desincorporación:** ${desincorporar.map(c => `${c.banco} \`...${c.ultimos4}\` (${c.estado})`).join(', ')}.`;
+                }
 
-                responseText += `### 2. 🔄 Cuentas Híbridas en Bolívares (Control Dual)\n`;
-                responseText += `| Banco | N° Cuenta / Terminación | Código V6 | Rol / Función | Estado |\n`;
-                responseText += `| :--- | :---: | :---: | :--- | :---: |\n`;
-                responseText += `| **BNC** | \`0191-0199-1021-0011-2731\` (\`...2731\`) | \`1.1.01.02.002\` | Punto de Venta (POS) en taquilla y débito inmediato | ✅ Activa |\n`;
-                responseText += `| **Bancaribe** | \`0114-0502-1450-2005-9957\` (\`...9957\`) | \`1.1.01.02.009\` | Cobros de Instalaciones / Nuevos contratos y egresos de obra | ✅ Activa |\n\n`;
-
-                responseText += `### 3. 📤 Cuentas Pagadoras en Bolívares (Egresos Estrictos · Prohibido Cobrar Clientes)\n`;
-                responseText += `| Banco | N° Cuenta / Terminación | Código V6 | Rol Exclusivo | Restricción |\n`;
-                responseText += `| :--- | :---: | :---: | :--- | :--- |\n`;
-                responseText += `| **BNC** | \`0191-0199-1021-0011-9469\` (\`...9469\`) | \`1.1.01.02.003\` | **Nómina y RRHH**: Sueldos, viáticos, vacaciones, liquidaciones | 🚫 **Prohibido cobros de clientes** (C02) |\n`;
-                responseText += `| **BDV** | \`0102-0491-1000-0035-9572\` (\`...9572\`) | — | **Tributos**: SENIAT, Alcaldías, CONATEL, IVSS, FAOV, INCES | 🚫 **Exclusiva para obligaciones fiscales** (C05) |\n\n`;
-
-                responseText += `### 4. 💵 Cuentas en Divisas USD (Custodia / V6: 1.1.01.03.001 - 008)\n`;
-                responseText += `Disponemos de **8 cuentas en moneda extranjera (USD)** en: BNC, Banplus, Banco Provincial, Bancaribe, BFC, Bancamiga, Sofitasa y Banco Plaza.\n\n`;
-
-                responseText += `### 5. 🧹 Regularización Patrimonial (Cuentas a Desincorporar / Personas Naturales)\n`;
-                responseText += `Se encuentran en proceso de desincorporación formal las cuentas personales (Elisaul 5695, Diego 5703, Bryant 6339, Sebastian 6271, Susana 6229) y cuentas inactivas (BFC 5080, Banplus 6937, 6929) según la política **C08**, para erradicar mezcla patrimonial con la persona jurídica.\n\n`;
-
-                responseText += `💡 *Puedes consultarme por cualquier cuenta específica (ej: "¿qué uso tiene la cuenta 3732?" o "cuenta 9469") o por el "procedimiento contable de depósitos por identificar".*`;
+                const aiText = await narrateWithAI(message, userName, {
+                    subTema,
+                    totalCuentas,
+                    recaudadoras: recaudadoras.map(c => ({ banco: c.banco, ultimos4: c.ultimos4, codigoV6: c.codigoContableV6, uso: c.usoOriginal || c.rol })),
+                    hibridas: hibridas.map(c => ({ banco: c.banco, ultimos4: c.ultimos4, codigoV6: c.codigoContableV6, uso: c.usoOriginal || c.rol })),
+                    pagadoras: pagadoras.map(c => ({ banco: c.banco, ultimos4: c.ultimos4, codigoV6: c.codigoContableV6, uso: c.usoOriginal || c.rol, prohibicion: 'No recibir cobros de clientes' })),
+                    divisasUSD: divisas.map(c => ({ banco: c.banco, ultimos4: c.ultimos4, estado: c.estado, codigoV6: c.codigoContableV6, uso: c.usoOriginal || c.observaciones || c.rol })),
+                    enRevisionODesincorporacion: desincorporar.map(c => ({ banco: c.banco, ultimos4: c.ultimos4, titularidad: c.titularidad, estado: c.estado }))
+                }, fallbackText, history, { preserveMarkdownTable: subTema === 'MATRIZ_COMPLETA' });
 
                 return {
-                    text: responseText,
+                    text: aiText,
                     isCard: true,
                     cardData: {
-                        title: '🏛️ Matriz Plan de Bancos SGF V6',
-                        value: `${totalCuentas} Cuentas Registradas`,
-                        subtitle: 'SISPROT GLOBAL FIBER C.A · Segregación Tesorería',
+                        title: cardTitle,
+                        value: cardValue,
+                        subtitle: cardSubtitle,
                         color: '#3498db',
                         stats: [
                             { label: '📥 Recaudadoras Activas', value: `${recaudadoras.length} cuentas`, color: '#2ecc71' },
-                            { label: '🔄 Híbridas (POS/Inst)', value: '2 cuentas', color: '#9b59b6' },
+                            { label: '🔄 Híbridas (POS/Inst)', value: `${hibridas.length} cuentas`, color: '#9b59b6' },
                             { label: '📤 Pagadoras (RRHH/Trib)', value: `${pagadoras.length} cuentas`, color: '#e74c3c' },
-                            { label: '💵 Divisas USD (Custodia)', value: `${divisas.length} cuentas`, color: '#f39c12' }
+                            { label: '💵 Divisas USD', value: `${divisas.length} cuentas`, color: '#f39c12' }
                         ]
                     }
                 };
@@ -3778,36 +3962,65 @@ export const processQuery = async (message, data, history = [], userName = "", c
 
                 if (!cuenta) {
                     return {
-                        text: `Disculpa ${userName}, no encontré ninguna cuenta bancaria registrada con la terminación **"${raw4 || 'indicada'}"** en el Plan de Bancos SGF V6.\n\nLas cuentas principales registradas son:\n- **BNC Recaudadora:** 3732\n- **BNC POS/Débito:** 2731\n- **BNC Nómina/RRHH:** 9469\n- **Provincial Recaudadora:** 4588\n- **Banplus Recaudadora:** 6895\n- **Bancaribe Instalaciones:** 9957\n- **BDV Tributos:** 9572`,
+                        text: `No encontré ninguna cuenta registrada con terminación **"${raw4 || 'indicada'}"** en el Plan de Bancos SGF V6.\n\nLas cuentas operativas principales son: **BNC 3732** (Recaudadora), **BNC 2731** (POS/Débito), **BNC 9469** (Nómina), **Provincial 4588**, **Banplus 6895**, **Bancaribe 9957** y **BDV 9572** (Tributos).`,
                         isCard: false
                     };
                 }
 
                 const badgeRol = cuenta.esRecaudadora ? '📥 Recaudadora' : (cuenta.esPagadora ? '📤 Pagadora' : (cuenta.esHibrida ? '🔄 Híbrida' : '💵 Custodia'));
+                const qDet = normalizeText(message);
+                const asksForMovements = qDet.includes('movimiento') || qDet.includes('ingreso') || qDet.includes('entro') || qDet.includes('cobro') || qDet.includes('hoy') || qDet.includes('ayer') || qDet.includes('mes');
 
-                let responseText = `**${userName}**, aquí tienes la ficha técnica oficial de la cuenta **${cuenta.banco} (...${cuenta.ultimos4})** según el **Plan de Bancos SGF V6**:\n\n`;
-                responseText += `### 🏦 ${cuenta.bancoNombre || cuenta.banco} — Cuenta N° ${cuenta.ultimos4}\n`;
-                responseText += `- **Número Completo:** \`${cuenta.numeroCuenta}\`\n`;
-                responseText += `- **Titular:** **${cuenta.titular}** (${cuenta.rif})\n`;
-                responseText += `- **Moneda:** **${cuenta.moneda}** (${cuenta.moneda === 'VES' ? 'Bolívares' : 'Dólares USD'})\n`;
-                responseText += `- **Rol Oficial:** **${badgeRol}** (${cuenta.rol})\n`;
-                responseText += `- **Código Contable V6:** \`${cuenta.codigoContableV6 || 'En asignación'}\`\n`;
-                responseText += `- **Cuenta Contable V6:** *${cuenta.cuentaContableV6 || cuenta.bancoNombre}*\n`;
-                responseText += `- **Estatus Operativo:** **${cuenta.estado}**\n\n`;
-
-                responseText += `📋 **Reglas de Operación:**\n`;
-                responseText += `- 🟢 **Entradas Permitidas:** ${cuenta.entradasPermitidas}\n`;
-                responseText += `- 🔴 **Salidas Permitidas:** ${cuenta.salidasPermitidas}\n`;
-                if (cuenta.observaciones) {
-                    responseText += `- ℹ️ **Observaciones:** ${cuenta.observaciones}\n`;
+                let movData = null;
+                let movPeriod = null;
+                if (asksForMovements) {
+                    try {
+                        const parsedD = parseSpanishDateRange(message, parameters);
+                        movPeriod = parsedD;
+                        movData = await fetchBankAccountMovements({
+                            last4: cuenta.ultimos4,
+                            startDate: parsedD.startDate,
+                            endDate: parsedD.endDate
+                        });
+                    } catch (_) {}
                 }
+
+                let fallbackDet = `**${cuenta.bancoNombre || cuenta.banco} — Cuenta ...${cuenta.ultimos4}** (\`${cuenta.numeroCuenta}\`):\n` +
+                    `- **Titular:** ${cuenta.titular} (${cuenta.rif}) · **Moneda:** ${cuenta.moneda}\n` +
+                    `- **Rol:** **${badgeRol}** (${cuenta.usoOriginal || cuenta.rol}) · **Código V6:** \`${cuenta.codigoContableV6 || 'En asignación'}\`\n` +
+                    `- **Entradas permitidas:** ${cuenta.entradasPermitidas}\n` +
+                    `- **Salidas permitidas:** ${cuenta.salidasPermitidas}` +
+                    (cuenta.observaciones ? `\n- **Nota:** ${cuenta.observaciones}` : '') +
+                    (movData ? `\n\n💳 **Movimientos registrados (${movPeriod.startDate} al ${movPeriod.endDate}):** **Bs ${movData.totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** en ${movData.count} operaciones.` : '');
+
+                const responseText = await narrateWithAI(message, userName, {
+                    cuenta: {
+                        banco: cuenta.bancoNombre || cuenta.banco,
+                        ultimos4: cuenta.ultimos4,
+                        numeroCuenta: cuenta.numeroCuenta,
+                        moneda: cuenta.moneda,
+                        rol: cuenta.rol,
+                        uso: cuenta.usoOriginal,
+                        estado: cuenta.estado,
+                        codigoContableV6: cuenta.codigoContableV6,
+                        entradasPermitidas: cuenta.entradasPermitidas,
+                        salidasPermitidas: cuenta.salidasPermitidas,
+                        observaciones: cuenta.observaciones
+                    },
+                    movimientosPeriodo: movData ? {
+                        desde: movPeriod.startDate,
+                        hasta: movPeriod.endDate,
+                        cantidad: movData.count,
+                        totalBs: movData.totalBs
+                    } : null
+                }, fallbackDet, history);
 
                 return {
                     text: responseText,
                     isCard: true,
                     cardData: {
                         title: `🏦 Ficha de Cuenta ${cuenta.banco} (...${cuenta.ultimos4})`,
-                        value: badgeRol,
+                        value: movData ? `Bs ${movData.totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })}` : badgeRol,
                         subtitle: `${cuenta.numeroCuenta} · ${cuenta.titular}`,
                         color: cuenta.esRecaudadora ? '#2ecc71' : (cuenta.esPagadora ? '#e74c3c' : '#3498db'),
                         stats: [
@@ -4019,10 +4232,24 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         const movTotalFmt = movUsd > 0
                             ? `**$${formatUSD(movUsd)} USD** | **Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`
                             : `**Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`;
-                        responseText += `\n\n🏦 **Detalle específico Cuenta ...${accountLast4} (Movimientos Bancarios):**\n` +
-                            `- Ingresos acreditados en cuenta **...${accountLast4}**: ${movTotalFmt} (${accountMovements.count} movimientos).\n` +
-                            `- *Nota:* El bloque superior de \`payment_company\` consolida todos los cobros de la entidad bancaria (${bankFilter ? bankFilter.toUpperCase() : 'Banco'}), mientras que movimientos bancarios discrimina la cuenta **...${accountLast4}**.`;
+                        responseText += `\n\n🏦 **Movimientos acreditados en la cuenta ...${accountLast4}:**\n` +
+                            `- Ingresos registrados en esa cuenta específica: ${movTotalFmt} (${accountMovements.count} movimientos).\n` +
+                            `- *(El resumen superior muestra todos los cobros registrados en la entidad bancaria; este bloque detalla únicamente la cuenta ...${accountLast4}).*`;
                     }
+
+                    const finalBankText = await narrateWithAI(message, userName, {
+                        banco: targetBankName,
+                        periodo: `${sDate} al ${eDate}`,
+                        totalUsd,
+                        totalBs,
+                        totalPagos,
+                        porBanco: byBank,
+                        cuentaEspecifica: accountLast4 && accountMovements ? {
+                            ultimos4: accountLast4,
+                            movimientos: accountMovements.count,
+                            montoBs: accountMovements.totalBs || 0
+                        } : null
+                    }, responseText, history, { preserveMarkdownTable: hasMultipleDays || isRangeQuery });
 
                     // --- Stats para la tarjeta visual ---
                     const stats = [
@@ -4033,7 +4260,7 @@ export const processQuery = async (message, data, history = [], userName = "", c
                     ];
 
                     return {
-                        text: responseText,
+                        text: finalBankText,
                         isCard: true,
                         cardData: {
                             title: `💳 Balance de Ingresos Bancarios`,
@@ -4061,21 +4288,28 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         .map(([metodo, count]) => `- **${metodo}**: ${count}`).join('\n');
 
                     const comp = data.morosidadComparativa;
-                    const msgText = `**${userName}**, aquí tienes el indicador de **Adopción de Pago Automático** (fuente: Taurus \`clients/payment_methods\`):\n\n` +
-                        `💳 **Cobertura sobre Cartera Activa:**\n` +
-                        `- **Afiliaciones activas totales:** **${data.afiliacionesActivas}** (${data.contratosUnicosAfiliados} contratos únicos)\n` +
-                        `- **Contratos activos con débito afiliado:** **${data.activosConAfiliacion}** de **${data.carteraActivaComercial}** (**${data.porcentajeAdopcionActivos}%** de adopción)\n\n` +
-                        `🏢 **Adopción por Segmento:**\n` +
-                        `- **Residencial:** **${data.residencial.afiliados}** / ${data.residencial.activos} activos (**${data.residencial.porcentaje}%**)\n` +
-                        `- **PYME:** **${data.pyme.afiliados}** / ${data.pyme.activos} activos (**${data.pyme.porcentaje}%**)\n\n` +
-                        `📉 **Impacto en Morosidad / Suspensión:**\n` +
-                        `- Tasa de suspensión en **afiliados**: **${comp.tasaSuspensionAfiliados}%** (${comp.suspendidosAfiliados} suspendidos)\n` +
-                        `- Tasa de suspensión en **no afiliados**: **${comp.tasaSuspensionSinAfiliar}%** (${comp.suspendidosSinAfiliar} suspendidos)\n\n` +
-                        (topBancos ? `🏦 **Top Bancos Afiliados:**\n${topBancos}\n\n` : '') +
-                        (topMetodos ? `⚙️ **Métodos:**\n${topMetodos}` : '');
+                    const fallbackText = `Actualmente tenemos **${data.activosConAfiliacion} contratos activos** con débito afiliado de una cartera activa de **${data.carteraActivaComercial}** (**${data.porcentajeAdopcionActivos}%** de adopción), con **${data.afiliacionesActivas}** métodos afiliados activos en total.\n\n` +
+                        `- **Residencial:** **${data.residencial.afiliados}** de ${data.residencial.activos} activos (**${data.residencial.porcentaje}%**)\n` +
+                        `- **PYME:** **${data.pyme.afiliados}** de ${data.pyme.activos} activos (**${data.pyme.porcentaje}%**)\n` +
+                        `- **Impacto en morosidad:** entre clientes afiliados la tasa de suspensión es **${comp.tasaSuspensionAfiliados}%** (${comp.suspendidosAfiliados} suspendidos), frente a **${comp.tasaSuspensionSinAfiliar}%** en clientes sin afiliación (${comp.suspendidosSinAfiliar} suspendidos).\n` +
+                        (topBancos ? `\n**Principales bancos afiliados:**\n${topBancos}` : '') +
+                        (topMetodos ? `\n\n**Métodos configurados:**\n${topMetodos}` : '');
+
+                    const responseText = await narrateWithAI(message, userName, {
+                        afiliacionesActivasTotales: data.afiliacionesActivas,
+                        contratosUnicosAfiliados: data.contratosUnicosAfiliados,
+                        activosConAfiliacion: data.activosConAfiliacion,
+                        carteraActivaComercial: data.carteraActivaComercial,
+                        porcentajeAdopcionActivos: data.porcentajeAdopcionActivos,
+                        residencial: data.residencial,
+                        pyme: data.pyme,
+                        comparativaMorosidad: comp,
+                        topBancos: data.porBanco.slice(0, 5),
+                        topMetodos: data.porMetodo.slice(0, 5)
+                    }, fallbackText, history);
 
                     return {
-                        text: msgText.trim(),
+                        text: responseText,
                         isCard: true,
                         cardData: {
                             title: '💳 Adopción de Pago Automático',
@@ -4093,7 +4327,7 @@ export const processQuery = async (message, data, history = [], userName = "", c
                 } catch (err) {
                     console.error('Error ADOPCION_PAGO_AUTOMATICO:', err);
                     return {
-                        text: `Lo siento ${userName}, ocurrió un error al consultar la adopción de pago automático: *${err.message}*.`,
+                        text: `No pude consultar en este momento la adopción de pago automático, ${userName}. Si quieres intentamos de nuevo en unos segundos.`,
                         isCard: false
                     };
                 }
@@ -4119,17 +4353,17 @@ export const processQuery = async (message, data, history = [], userName = "", c
                     const c = data.conciliacion;
                     const r = data.reportesPortal;
                     const bancosDetalle = data.porBanco.slice(0, 5).map(([banco, d]) =>
-                        `- **${banco}**: ${d.total} pagos ($${formatUSD(d.usd)}) | ✅ ${d.matched} match · ⚠️ ${d.unmatched} sin match ($${formatUSD(d.unmatchedUsd)})`
+                        `- **${banco}**: ${d.total} pagos ($${formatUSD(d.usd)}) | ✅ ${d.matched} conciliados · ⚠️ ${d.unmatched} sin conciliar ($${formatUSD(d.unmatchedUsd)}) · ❓ ${d.unknown} desconocidos`
                     ).join('\n');
 
                     const eventLabels = {
-                        payment: '✅ Pago procesado (payment)',
-                        not_found: '🔎 No encontrado en banco (not_found)',
-                        definitely_not_found: '❌ Definitivo no encontrado',
-                        debit_failed: '💳 Débito fallido (debit_failed)',
-                        canceled: '🚫 Reporte cancelado (canceled)',
-                        used: '♻️ Referencia ya usada (used)',
-                        error: '⚠️ Error de validación (error)'
+                        payment: '✅ Pago procesado con éxito',
+                        not_found: '🔎 Pago no encontrado aún en el banco',
+                        definitely_not_found: '❌ Referencia no ubicada en banco',
+                        debit_failed: '💳 Débito automático fallido',
+                        canceled: '🚫 Reporte cancelado por el cliente',
+                        used: '♻️ Referencia ya utilizada previamente',
+                        error: '⚠️ Error al validar el reporte'
                     };
                     const eventosDetalle = Object.entries(r.porEvento)
                         .sort((a, b) => b[1] - a[1])
@@ -4137,28 +4371,62 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         .map(([ev, cnt]) => `- **${eventLabels[ev] || ev}**: ${cnt}`).join('\n');
 
                     const scopeLabel = data.bankFilter ? ` en **${data.bankFilter.toUpperCase()}**` : '';
-                    const msgText = `**${userName}**, análisis de **Conciliación y Fricción de Pagos** (${data.startDate} al ${data.endDate}${scopeLabel}):\n\n` +
-                        `🏦 **Conciliación Bancaria (\`payment_company\`):**\n` +
-                        `- **Total movimientos analizados:** **${data.totalPagos}** ($${formatUSD(data.totalUsd)} USD | Bs ${data.totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })})\n` +
-                        `- **Tasa de Match automático:** **${c.tasaMatch}%** (${c.matchedCount} matched por $${formatUSD(c.matchedUsd)})\n` +
-                        `- **Sin Match (pendiente por conciliar):** **${c.unmatchedCount}** operaciones (**$${formatUSD(c.unmatchedUsd)} USD**)\n` +
-                        `- **Conocidos vs Desconocidos:** ${data.conocidos.count} conocidos ($${formatUSD(data.conocidos.usd)}) | ${data.desconocidos.count} desconocidos ($${formatUSD(data.desconocidos.usd)})\n\n` +
-                        (bancosDetalle ? `📊 **Por Banco:**\n${bancosDetalle}\n\n` : '') +
-                        `🧾 **Fricción en Reportes del Portal (\`validation/logs\`):**\n` +
-                        `- **Intentos evaluados en el período:** ${r.muestraAnalizada}${r.truncado ? ` (de ${r.totalLogs} totales)` : ''}\n` +
-                        `- **Tasa de fricción / fallos:** **${r.tasaFriccion}%** (${r.friccionTotal} intentos con falla, cancelación o referencia no encontrada)\n` +
-                        (eventosDetalle ? `\n${eventosDetalle}` : '');
+                    const portalScopeNote = data.bankFilter
+                        ? ` *(cifras generales del portal de clientes en ese período)*`
+                        : '';
+
+                    const fallbackText = `Entre el **${data.startDate}** y el **${data.endDate}**${scopeLabel}, se registraron **${data.totalPagos} movimientos de cobro** por **$${formatUSD(data.totalUsd)} USD** (Bs ${data.totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })}):\n\n` +
+                        `- **Conciliación automática:** **${c.tasaMatch}%** (${c.matchedCount} pagos conciliados por $${formatUSD(c.matchedUsd)})\n` +
+                        `- **Pendientes por conciliar:** **${c.unmatchedCount}** operaciones por **$${formatUSD(c.unmatchedUsd)} USD**\n` +
+                        `- **Origen de pagos:** **${data.conocidos.count} conocidos** ($${formatUSD(data.conocidos.usd)}) y **${data.desconocidos.count} desconocidos** ($${formatUSD(data.desconocidos.usd)})\n\n` +
+                        (bancosDetalle ? `**Desglose bancario:**\n${bancosDetalle}\n\n` : '') +
+                        `**Experiencia en reportes del portal**${portalScopeNote}:\n` +
+                        `- De **${r.muestraAnalizada}** intentos evaluados, el **${r.tasaFriccion}%** (**${r.friccionTotal}** casos) presentó alguna fricción (cancelación, débito fallido o referencia no encontrada):\n` +
+                        (eventosDetalle || '');
+
+                    const responseText = await narrateWithAI(message, userName, {
+                        periodo: `${data.startDate} al ${data.endDate}`,
+                        filtroBanco: data.bankFilter || 'Todos los bancos',
+                        conciliacionBancaria: {
+                            totalPagos: data.totalPagos,
+                            totalUsd: data.totalUsd,
+                            totalBs: data.totalBs,
+                            tasaMatchPorcentaje: c.tasaMatch,
+                            conciliados: c.matchedCount,
+                            conciliadosUsd: c.matchedUsd,
+                            sinMatch: c.unmatchedCount,
+                            sinMatchUsd: c.unmatchedUsd,
+                            pagosConocidos: data.conocidos,
+                            pagosDesconocidos: data.desconocidos,
+                            porBanco: data.porBanco
+                        },
+                        friccionPortalClientesGeneral: {
+                            nota: data.bankFilter ? 'Los intentos de reporte en el portal corresponden al total de clientes en el período, sin desglose por banco.' : null,
+                            intentosEvaluados: r.muestraAnalizada,
+                            totalPeriodo: r.totalLogs,
+                            tasaFriccionPorcentaje: r.tasaFriccion,
+                            totalConFriccion: r.friccionTotal,
+                            detalleEventos: {
+                                exitosos: r.porEvento.payment || 0,
+                                cancelados: r.porEvento.canceled || 0,
+                                debitoFallido: r.porEvento.debit_failed || 0,
+                                noEncontrado: (r.porEvento.not_found || 0) + (r.porEvento.definitely_not_found || 0),
+                                referenciaYaUsada: r.porEvento.used || 0,
+                                errores: r.porEvento.error || 0
+                            }
+                        }
+                    }, fallbackText, history);
 
                     return {
-                        text: msgText.trim(),
+                        text: responseText,
                         isCard: true,
                         cardData: {
-                            title: '⚖️ Conciliación y Fricción de Pagos',
-                            value: `${c.tasaMatch}% Match`,
+                            title: `⚖️ Conciliación y Fricción${data.bankFilter ? ` (${data.bankFilter.toUpperCase()})` : ''}`,
+                            value: `${c.tasaMatch}% Conciliado`,
                             subtitle: `${data.startDate} al ${data.endDate} · ${data.totalPagos} cobros analizados`,
                             color: c.tasaMatch >= 85 ? '#2ecc71' : '#f59e0b',
                             stats: [
-                                { label: 'Cobros Sin Match', value: `${c.unmatchedCount} ($${formatUSD(c.unmatchedUsd)})`, color: '#e74c3c' },
+                                { label: 'Cobros Sin Conciliar', value: `${c.unmatchedCount} ($${formatUSD(c.unmatchedUsd)})`, color: '#e74c3c' },
                                 { label: 'Pagos Desconocidos', value: `${data.desconocidos.count} ($${formatUSD(data.desconocidos.usd)})`, color: '#f59e0b' },
                                 { label: 'Fricción Portal', value: `${r.tasaFriccion}% (${r.friccionTotal})`, color: '#9b59b6' },
                                 { label: 'Total Cobros USD', value: `$${formatUSD(data.totalUsd)}`, color: '#2ecc71' }
@@ -4168,7 +4436,7 @@ export const processQuery = async (message, data, history = [], userName = "", c
                 } catch (err) {
                     console.error('Error CONCILIACION_FRICCION_PAGOS:', err);
                     return {
-                        text: `Lo siento ${userName}, ocurrió un error al consultar conciliación y fricción de pagos: *${err.message}*.`,
+                        text: `No pude obtener el análisis de conciliación y fricción en este momento, ${userName}.`,
                         isCard: false
                     };
                 }
@@ -4188,7 +4456,7 @@ export const processQuery = async (message, data, history = [], userName = "", c
                             const total = o.onus_total ?? o.total ?? o.total_onus ?? 0;
                             const caidas = o.caidas ?? Math.max(0, total - enLinea);
                             const pct = total > 0 ? ((enLinea / total) * 100).toFixed(1) : '0.0';
-                            return `- **${name}**: 🟢 ${enLinea}/${total} en línea (${pct}%) · 🔴 ${caidas} caídas`;
+                            return `- **${name}**: ${enLinea}/${total} en línea (**${pct}%**) · ${caidas} caídas`;
                         }).join('\n')
                         : '- Sin detalle por OLT reportado en este ciclo.';
 
@@ -4196,11 +4464,11 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         ? inc.lista.slice(0, 5).map(it =>
                             `- **${it.codigo || it.id || 'INC'}** (${it.tipo || 'incidencia'}): ${it.titulo || it.descripcion || it.detalle || it.olt || 'En curso'}${it.zona ? ` [${it.zona}]` : ''}${it.clientes_afectados ? ` — **${it.clientes_afectados} clientes**` : ''}`
                         ).join('\n')
-                        : '- ✅ Ninguna incidencia masiva abierta en este momento.';
+                        : '- Sin incidencias masivas abiertas en este momento.';
 
                     const desactualizadoBadge = sal.desactualizado
-                        ? `⚠️ **Monitor desactualizado** (último ciclo hace ${sal.segundos_desde_ultimo_ciclo ?? 'N/A'}s)`
-                        : `✅ **Monitor al día** (hace ${sal.segundos_desde_ultimo_ciclo ?? 0}s)`;
+                        ? `⚠️ Desactualizado (última lectura hace ${sal.segundos_desde_ultimo_ciclo ?? 'N/A'}s)`
+                        : `✅ Al día (actualizado hace ${sal.segundos_desde_ultimo_ciclo ?? 0}s)`;
 
                     const carrierLabel = Array.isArray(est.carrier)
                         ? est.carrier.map(c => `${c.nombre}: ${String(c.estado || '').toLowerCase() === 'ok' ? '🟢 OK' : `🔴 ${c.estado || 'FALLA'}`}`).join(' | ')
@@ -4210,17 +4478,35 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         ? (est.carrier_todo_caido ? 'CAÍDO' : est.carrier.every(c => String(c.estado || '').toLowerCase() === 'ok') ? 'OPERATIVO' : 'DEGRADADO')
                         : String(est.carrier || 'OK').toUpperCase();
 
-                    const msgText = `**${userName}**, aquí tienes el estado en tiempo real de la **Salud General de Red**:\n\n` +
-                        `🌐 **Resumen Global de Conectividad:**\n` +
-                        `- **Carrier Principal:** ${carrierIcon}\n` +
-                        `- **ONUs en línea:** **${est.total_en_linea} / ${est.total_onus}** (**${est.porcentaje_en_linea}%**) · **Caídas:** ${est.total_caidas}\n` +
-                        `- **Motor Zabbix:** ${desactualizadoBadge}\n` +
-                        `- **Incidencias activas:** **${est.incidencias_abiertas}** (${est.clientes_afectados} clientes afectados) · **Mantenimientos:** ${est.mantenimientos_activos}\n\n` +
-                        `🖥️ **Detalle por OLT:**\n${oltsTexto}\n\n` +
-                        `🚨 **Incidencias Abiertas Recientes:**\n${incLista}`;
+                    const mantCount = Array.isArray(est.mantenimientos_activos)
+                        ? est.mantenimientos_activos.length
+                        : (Number(est.mantenimientos_activos) || 0);
+
+                    const fallbackText = `En este momento la red opera al **${est.porcentaje_en_linea}% de conectividad** (**${est.total_en_linea} de ${est.total_onus} ONUs en línea**, con **${est.total_caidas} caídas**):\n\n` +
+                        `- **Salida Internacional / Carrier:** ${carrierIcon}\n` +
+                        `- **Estado del monitoreo:** ${desactualizadoBadge}\n` +
+                        `- **Incidencias activas:** **${est.incidencias_abiertas}** eventos afectando a **${est.clientes_afectados} clientes** · Mantenimientos en curso: **${mantCount}**\n\n` +
+                        `**Estado por OLT:**\n${oltsTexto}\n\n` +
+                        `**Incidencias más relevantes:**\n${incLista}`;
+
+                    const responseText = await narrateWithAI(message, userName, {
+                        conectividadGlobalPct: est.porcentaje_en_linea,
+                        onusEnLinea: est.total_en_linea,
+                        totalOnus: est.total_onus,
+                        onusCaidas: est.total_caidas,
+                        carrier: est.carrier,
+                        carrierTodoCaido: est.carrier_todo_caido,
+                        monitoreoAlDia: !sal.desactualizado,
+                        segundosDesdeUltimoCiclo: sal.segundos_desde_ultimo_ciclo,
+                        incidenciasAbiertas: est.incidencias_abiertas,
+                        clientesAfectados: est.clientes_afectados,
+                        mantenimientosActivos: mantCount,
+                        olts: est.olts,
+                        principalesIncidencias: (inc.lista || []).slice(0, 6)
+                    }, fallbackText, history);
 
                     return {
-                        text: msgText.trim(),
+                        text: responseText,
                         isCard: true,
                         cardData: {
                             title: '📡 Salud General de Red',
@@ -4231,14 +4517,14 @@ export const processQuery = async (message, data, history = [], userName = "", c
                                 { label: 'ONUs En Línea', value: `${est.total_en_linea}/${est.total_onus}`, color: '#2ecc71' },
                                 { label: 'ONUs Caídas', value: est.total_caidas, color: '#e74c3c' },
                                 { label: 'Incidencias Abiertas', value: est.incidencias_abiertas, color: '#f59e0b' },
-                                { label: 'Último Ciclo Zabbix', value: `${sal.segundos_desde_ultimo_ciclo ?? 'N/A'}s`, color: sal.desactualizado ? '#e74c3c' : '#3b82f6' }
+                                { label: 'Última Lectura Red', value: `${sal.segundos_desde_ultimo_ciclo ?? 'N/A'}s`, color: sal.desactualizado ? '#e74c3c' : '#3b82f6' }
                             ]
                         }
                     };
                 } catch (err) {
                     console.error('Error SALUD_RED:', err);
                     return {
-                        text: `Lo siento ${userName}, no pude consultar el monitoreo de red en este momento: *${err.message}*.`,
+                        text: `No pude consultar el monitoreo en tiempo real en este momento, ${userName}.`,
                         isCard: false
                     };
                 }
@@ -4246,11 +4532,19 @@ export const processQuery = async (message, data, history = [], userName = "", c
 
             case 'UNKNOWN':
             default: {
+                const smartReply = await conversationalFallbackWithAI(message, userName, history, clientes, currentPage);
+                if (smartReply) {
+                    return {
+                        text: smartReply,
+                        isCard: false
+                    };
+                }
+
                 // Registrar consulta no respondida para mejora continua
                 registerUnansweredQuery(query, userName, currentPage);
 
                 return {
-                    text: `Disculpa ${userName}, no logré entender muy bien tu mensaje. ¿Podrías decirme con más claridad qué intentaste consultar para poder ayudarte mejor? 😊\n\nSi gustas, puedes pedirme consultar clientes de una zona, ver el balance de cobros en los bancos, o buscar a un cliente específico por su nombre o cédula.`,
+                    text: `Cuéntame un poco más de lo que necesitas revisar, ${userName}. Puedo ayudarte con métricas de clientes (por estado, sector o segmento PYME/Residencial), cobranzas y conciliación por banco, adopción de pago automático, el Plan de Bancos o el estado actual de la red.`,
                     isCard: false
                 };
             }
