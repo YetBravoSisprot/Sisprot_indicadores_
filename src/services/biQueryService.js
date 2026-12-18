@@ -432,7 +432,7 @@ export const getBankPaymentsMetrics = async ({ bank = null, method = null, start
     const end = endDate || today;
 
     let allPayments = [];
-    let nextUrl = `${PAYMENTS_URL}?page_size=500&created_at_after=${start}&created_at_before=${end}`;
+    let nextUrl = `${PAYMENTS_URL}?powerbi=true&page_size=500&created_at_after=${start}&created_at_before=${end}`;
     let iterations = 0;
 
     const invalidBankKeywords = ['todos', 'todo', 'all', 'bancos', 'banco', 'general', 'cualquiera', 'ninguno', 'total'];
@@ -467,7 +467,7 @@ export const getBankPaymentsMetrics = async ({ bank = null, method = null, start
 
     // Intentar primero con remove_pagination=true para respuesta ultrarrápida en 1 petición
     try {
-        const directUrl = `${PAYMENTS_URL}?remove_pagination=true&created_at_after=${start}&created_at_before=${end}`;
+        const directUrl = `${PAYMENTS_URL}?powerbi=true&remove_pagination=true&created_at_after=${start}&created_at_before=${end}`;
         const response = await fetch(directUrl, {
             headers: {
                 'x-api-key': TOKEN,
