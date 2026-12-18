@@ -27,6 +27,12 @@ import {
     findCuentasByBanco
 } from './planDeBancos.js';
 import { getBankMovementsSummary, fetchBankMovements } from './bankMovementService.js';
+import {
+    fetchAutoPayAdoptionMetrics,
+    fetchPaymentReconciliationMetrics,
+    fetchBankAccountMovements,
+    fetchNetworkHealthMetrics
+} from '../../services/susanaBiService.js';
 
 
 
@@ -283,7 +289,7 @@ const fetchBankPayments = async (bankFilter = null, methodFilter = null, startDa
 
     // Intento 1: remove_pagination=true (Ultrarrápido, 1 sola petición HTTP directa)
     try {
-        const directUrl = `${PAYMENTS_URL}?remove_pagination=true&created_at_after=${start}&created_at_before=${end}`;
+        const directUrl = `${PAYMENTS_URL}?powerbi=true&remove_pagination=true&created_at_after=${start}&created_at_before=${end}`;
         const response = await fetch(directUrl, {
             headers: {
                 'x-api-key': TOKEN,
@@ -309,7 +315,7 @@ const fetchBankPayments = async (bankFilter = null, methodFilter = null, startDa
     }
 
     // Intento 2: Paginado estándar en caso de fallo
-    let nextUrl = `${PAYMENTS_URL}?page_size=500&created_at_after=${start}&created_at_before=${end}`;
+    let nextUrl = `${PAYMENTS_URL}?powerbi=true&page_size=500&created_at_after=${start}&created_at_before=${end}`;
     let iterations = 0;
 
     while (nextUrl && iterations < 15) {
@@ -664,17 +670,78 @@ const pageKnowledge = {
     }
 };
 
+// --- HELPERS NLU LOCAL (limpieza de saludos, tipos de cliente y bancos) ---
+const stripLeadingGreeting = (q) => {
+    if (!q) return { text: '', wasGreeting: false, wasThanks: false };
+    const clean = q
+        .replace(/^(ok\s+)?(muchas\s+|vale\s+|perfecto\s+|listo\s+)?gracias[\s,!.:;-]*(y\s+)?/i, '')
+        .replace(/^(hola|buenos dias|buenas tardes|buenas noches|saludos|que tal|hey|epa|buenas)[\s,!.:;-]*(como estas|todo bien|equipo|chronos)?[\s,!.:;-]*(y\s+)?/i, '')
+        .trim();
+    const wasThanks = /^(ok\s+)?(muchas\s+|vale\s+|perfecto\s+|listo\s+)?gracias\b/i.test(q);
+    const wasGreeting = /^(hola|buenos dias|buenas tardes|buenas noches|saludos|que tal|hey|epa|buenas)\b/i.test(q);
+    return { text: clean, wasGreeting, wasThanks };
+};
+
+const extractClientTypesFromQuery = (q) => {
+    const types = [];
+    if (/\bpymes?\b/i.test(q)) types.push('PYME');
+    if (/\bresidencial(es)?\b/i.test(q)) types.push('RESIDENCIAL');
+    if (/\bempleados?\b/i.test(q)) types.push('EMPLEADO');
+    if (/\bintercambios?\b/i.test(q)) types.push('INTERCAMBIO');
+    if (/\bgratis\b/i.test(q)) types.push('GRATIS');
+    return types;
+};
+
+const detectBankFromQuery = (q) => {
+    let bank = null;
+    if (q.includes("bancaribe") || q.includes("caribe")) bank = "BANCARIBE";
+    else if (/\bbnc\b/i.test(q) || q.includes("nacional de credito")) bank = "BNC";
+    else if (/\bbdv\b/i.test(q) || q.includes("venezuela")) bank = "BDV";
+    else if (q.includes("provincial") || q.includes("bbva")) bank = "PROVINCIAL";
+    else if (q.includes("banesco")) bank = "BANESCO";
+    else if (q.includes("banplus")) bank = "BANPLUS";
+    else if (q.includes("mercantil")) bank = "MERCANTIL";
+    else if (q.includes("zelle")) bank = "ZELLE";
+    else if (/\bbfc\b/i.test(q) || q.includes("fondo comun")) bank = "BFC";
+    else if (/\bbbp\b/i.test(q) || q.includes("bicentenario")) bank = "BBP";
+    else if (q.includes("exterior")) bank = "EXTERIOR";
+    else if (q.includes("caroni")) bank = "CARONI";
+    else if (q.includes("plaza")) bank = "PLAZA";
+    else if (q.includes("sofitasa")) bank = "SOFITASA";
+    else if (q.includes("100%")) bank = "100% BANCO";
+
+    let ultimos4 = null;
+    const digitsMatch = q.match(/\b(3732|2731|9469|4588|6895|6820|9957|9572|5080|6937|6929|5695|5703|6339|6271|6229)\b/);
+    if (digitsMatch) {
+        ultimos4 = digitsMatch[1];
+    } else if (bank === "BNC") {
+        if (q.includes("recaudadora") && !q.includes("taquilla")) ultimos4 = "3732";
+        else if (q.includes("taquilla") || q.includes("pos")) ultimos4 = "2731";
+    } else if (bank === "PROVINCIAL" && q.includes("recaudadora")) {
+        ultimos4 = "4588";
+    } else if (bank === "BANPLUS" && q.includes("recaudadora")) {
+        ultimos4 = "6895";
+    } else if (bank === "BANCARIBE" && (q.includes("instalacion") || q.includes("recaudadora"))) {
+        ultimos4 = "9957";
+    }
+    return { bank, ultimos4 };
+};
+
 // --- MOTOR NLU LOCAL DETERMINÍSTICO (Resiliencia Total Ante Fallos de Red o Clave) ---
 export const parseQueryLocally = (rawQuery, history = [], currentPage = "", userName = "") => {
-    const q = normalizeText(rawQuery);
+    const rawQ = normalizeText(rawQuery);
+    const { text: strippedQ, wasGreeting, wasThanks } = stripLeadingGreeting(rawQ);
 
-    // 0. Saludos y Agradecimientos
-    if (/^(hola|buenos dias|buenas tardes|buenas noches|saludos|que tal|hey)\b/i.test(q)) {
-        return { intent: 'SALUDO', parameters: {}, message: "¡Hola! ¿En qué puedo asistirte hoy?" };
+    // 0. Saludos y Agradecimientos SOLO si no hay una consulta útil detrás
+    if (!strippedQ) {
+        if (wasThanks) {
+            return { intent: 'AGRADECIMIENTO', parameters: {}, message: "¡A tu orden siempre!" };
+        }
+        if (wasGreeting) {
+            return { intent: 'SALUDO', parameters: {}, message: "¡Hola! ¿En qué puedo asistirte hoy?" };
+        }
     }
-    if (/^(gracias|muchas gracias|vale gracias|perfecto gracias|listo gracias)\b/i.test(q)) {
-        return { intent: 'AGRADECIMIENTO', parameters: {}, message: "¡A tu orden siempre!" };
-    }
+    const q = strippedQ || rawQ;
 
     // 1. Detección de Reactivados (Transición 34 -> 16 desde 2026)
     if (q.includes("reactivad") || q.includes("reactivaron") || q.includes("reactivacion") || q.includes("recuperados") || (currentPage.includes("Reactivados") && (q.includes("mes") || q.includes("sector") || q.includes("cuanto") || q.includes("cuantos")))) {
@@ -745,7 +812,28 @@ export const parseQueryLocally = (rawQuery, history = [], currentPage = "", user
         };
     }
 
-    // 5. Detección de Salud de Cartera
+    // 5A. Detección de Salud General de Red e Incidencias (Monitoreo Zabbix / OLTs / PON / Carrier)
+    if (
+        (q.includes("red") && (q.includes("salud") || q.includes("estado") || q.includes("como esta") || q.includes("incidencia") || q.includes("falla") || q.includes("caid"))) ||
+        q.includes("incidencias activas") ||
+        q.includes("fallas de red") ||
+        q.includes("fallas masivas") ||
+        q.includes("estado de las olt") ||
+        q.includes("estado olt") ||
+        q.includes("salud de red") ||
+        q.includes("onus en linea") ||
+        q.includes("onus caidas") ||
+        q.includes("clientes afectados") ||
+        q.includes("monitoreo de red")
+    ) {
+        return {
+            intent: 'SALUD_RED',
+            parameters: {},
+            message: "Consultando salud general de red, OLTs e incidencias activas..."
+        };
+    }
+
+    // 5B. Detección de Salud de Cartera
     if (q.includes("salud") || (q.includes("porcentaje") && q.includes("activo")) || q.includes("porcentaje pagando") || (currentPage.includes("Indicadores") && q.includes("salud"))) {
         return {
             intent: 'SALUD_CARTERA',
@@ -854,26 +942,83 @@ export const parseQueryLocally = (rawQuery, history = [], currentPage = "", user
         };
     }
 
-    // 10.4 Detección de Cuentas Recaudadoras / Saldos o Movimientos de Recaudadoras
+    // 10.2A Detección de Adopción de Pago Automático (Susana / Taurus payment_methods)
     if (
-        q.includes("recaudadora") ||
-        q.includes("recaudadoras") ||
-        q.includes("cuentas recaudadoras") ||
-        q.includes("cuenta recaudadora") ||
-        q.includes("cuentas de recaudacion") ||
-        q.includes("cuenta de recaudacion") ||
-        q.includes("saldos o movimientos de las cuentas recaudadoras") ||
-        q.includes("saldos o movimientos de cuentas recaudadoras") ||
-        q.includes("movimientos de las cuentas recaudadoras") ||
-        q.includes("movimientos de las recaudadoras") ||
-        q.includes("movimientos cuentas recaudadoras") ||
-        q.includes("saldo de las cuentas recaudadoras") ||
-        q.includes("saldo de las recaudadoras") ||
-        q.includes("saldos de cuentas recaudadoras") ||
-        q.includes("saldos cuentas recaudadoras") ||
-        q.includes("cuentas para cobrar") ||
-        q.includes("cuentas autorizadas para cobrar") ||
-        q.includes("donde cobran los clientes")
+        q.includes("pago automatico") ||
+        q.includes("pagos automaticos") ||
+        q.includes("debito afiliado") ||
+        q.includes("metodos afiliados") ||
+        q.includes("metodo afiliado") ||
+        q.includes("clientes afiliados") ||
+        q.includes("afiliacion de pago") ||
+        q.includes("adopcion de pago") ||
+        q.includes("domiciliacion")
+    ) {
+        return {
+            intent: 'ADOPCION_PAGO_AUTOMATICO',
+            parameters: {},
+            message: "Consultando adopción de pago automático y afiliaciones..."
+        };
+    }
+
+    // 10.2B Detección de Conciliación y Fricción de Pagos (payment_company + validation/logs)
+    if (
+        q.includes("conciliacion") ||
+        q.includes("sin match") ||
+        q.includes("unmatched") ||
+        q.includes("pagos desconocidos") ||
+        q.includes("pago desconocido") ||
+        q.includes("pagos conocidos") ||
+        q.includes("friccion") ||
+        q.includes("pagos fallidos") ||
+        q.includes("debito fallido") ||
+        q.includes("reportes cancelados") ||
+        q.includes("reportes de pago") ||
+        q.includes("logs de pago") ||
+        q.includes("pagos no encontrados")
+    ) {
+        const dateRange = parseSpanishDateRange(q);
+        const { bank: detectedBank } = detectBankFromQuery(q);
+        if (!dateRange.isExplicit) {
+            const nowLocal = new Date();
+            const firstDay = new Date(nowLocal.getFullYear(), nowLocal.getMonth(), 1);
+            dateRange.startDate = firstDay.toLocaleDateString('en-CA');
+            dateRange.endDate = nowLocal.toLocaleDateString('en-CA');
+        }
+        return {
+            intent: 'CONCILIACION_FRICCION_PAGOS',
+            parameters: {
+                banco: detectedBank,
+                startDate: dateRange.startDate,
+                endDate: dateRange.endDate
+            },
+            message: "Consultando conciliación bancaria (conocidos/sin match) y fricción de reportes..."
+        };
+    }
+
+    // 10.4 Detección de Cuentas Recaudadoras (SOLO si NO pidió un banco específico como BNC/Provincial/etc.)
+    const bankHitPrecheck = detectBankFromQuery(q);
+    if (
+        !bankHitPrecheck.bank && (
+            q.includes("recaudadora") ||
+            q.includes("recaudadoras") ||
+            q.includes("cuentas recaudadoras") ||
+            q.includes("cuenta recaudadora") ||
+            q.includes("cuentas de recaudacion") ||
+            q.includes("cuenta de recaudacion") ||
+            q.includes("saldos o movimientos de las cuentas recaudadoras") ||
+            q.includes("saldos o movimientos de cuentas recaudadoras") ||
+            q.includes("movimientos de las cuentas recaudadoras") ||
+            q.includes("movimientos de las recaudadoras") ||
+            q.includes("movimientos cuentas recaudadoras") ||
+            q.includes("saldo de las cuentas recaudadoras") ||
+            q.includes("saldo de las recaudadoras") ||
+            q.includes("saldos de cuentas recaudadoras") ||
+            q.includes("saldos cuentas recaudadoras") ||
+            q.includes("cuentas para cobrar") ||
+            q.includes("cuentas autorizadas para cobrar") ||
+            q.includes("donde cobran los clientes")
+        )
     ) {
         const dateRange = parseSpanishDateRange(q);
         return {
@@ -940,33 +1085,24 @@ export const parseQueryLocally = (rawQuery, history = [], currentPage = "", user
         "bancaribe", "caribe", "bnc", "bdv", "venezuela", "provincial", "bbva",
         "banplus", "banesco", "mercantil", "zelle", "sofitasa", "bfc", "fondo comun",
         "bicentenario", "bbp", "exterior", "caroni", "plaza", "100% banco",
-        "banco", "bancos", "cobros", "cobro", "pagos", "pago", "recaudacion", "recaudo",
+        "banco", "bancos", "cobros", "cobro", "pagos", "pago", "recaudacion", "recaudo", "recaudadora",
         "pago movil", "transferencia", "banca", "ingresos bancos", "desglose bancos",
-        "cuanto habia en", "cuanto hay en", "cuanto ingreso en", "cuanto entro en"
+        "cuanto habia en", "cuanto hay en", "cuanto ingreso", "cuanto entro", "ingreso al", "ingreso en"
     ];
     if (bancosKeywords.some(b => q.includes(b)) && !q.includes("arpu") && !q.includes("churn")) {
-        let detectedBank = null;
-        if (q.includes("bancaribe") || q.includes("caribe")) detectedBank = "BANCARIBE";
-        else if (q.includes("bnc") || q.includes("nacional de credito")) detectedBank = "BNC";
-        else if (q.includes("venezuela") || q.includes("bdv")) detectedBank = "BDV";
-        else if (q.includes("provincial") || q.includes("bbva")) detectedBank = "PROVINCIAL";
-        else if (q.includes("banesco")) detectedBank = "BANESCO";
-        else if (q.includes("banplus")) detectedBank = "BANPLUS";
-        else if (q.includes("mercantil")) detectedBank = "MERCANTIL";
-        else if (q.includes("zelle")) detectedBank = "ZELLE";
-        else if (q.includes("bfc") || q.includes("fondo comun")) detectedBank = "BFC";
-        else if (q.includes("bicentenario") || q.includes("bbp")) detectedBank = "BBP";
-        else if (q.includes("exterior")) detectedBank = "EXTERIOR";
-        else if (q.includes("caroni")) detectedBank = "CARONI";
-        else if (q.includes("plaza")) detectedBank = "PLAZA";
-        else if (q.includes("sofitasa")) detectedBank = "SOFITASA";
-        else if (q.includes("100%")) detectedBank = "100% BANCO";
-
+        const { bank: detectedBank, ultimos4: detectedAccountLast4 } = detectBankFromQuery(q);
         const dateRange = parseSpanishDateRange(q);
 
         return {
             intent: 'INGRESOS_BANCOS',
-            parameters: { banco: detectedBank, bank: detectedBank, startDate: dateRange.startDate, endDate: dateRange.endDate },
+            parameters: {
+                banco: detectedBank,
+                bank: detectedBank,
+                ultimos4: detectedAccountLast4,
+                startDate: dateRange.startDate,
+                endDate: dateRange.endDate,
+                isExplicit: dateRange.isExplicit
+            },
             message: detectedBank ? `Consultando cobranza en ${detectedBank}...` : "Consultando cobranza bancaria registrada..."
         };
     }
@@ -989,18 +1125,32 @@ export const parseQueryLocally = (rawQuery, history = [], currentPage = "", user
         };
     }
 
-    // 14. Estatus específicos de clientes
-    if (q.includes("activo") || q.includes("activos")) {
-        return { intent: 'TOTAL_CLIENTES', parameters: { status: 'Activo' }, message: "Consultando clientes activos..." };
+    // 14. Estatus específicos de clientes + Tipo (PYME, RESIDENCIAL, EMPLEADO, etc.)
+    const detectedTypes = extractClientTypesFromQuery(q);
+    const tipoParam = detectedTypes.length === 1 ? detectedTypes[0] : (detectedTypes.length > 1 ? detectedTypes : undefined);
+
+    let detectedStatus = null;
+    if (/\bactivos?\b/i.test(q)) detectedStatus = 'Activo';
+    else if (/\bsuspendidos?\b|\bcortados?\b/i.test(q)) detectedStatus = 'Suspendido';
+    else if (/\bcancelados?\b|\bcancelaron\b/i.test(q)) detectedStatus = 'Cancelado';
+    else if (/\bpausados?\b/i.test(q)) detectedStatus = 'Pausado';
+    else if (q.includes("por instalar")) detectedStatus = 'Por Instalar';
+
+    if (detectedStatus) {
+        return {
+            intent: 'TOTAL_CLIENTES',
+            parameters: { status: detectedStatus, ...(tipoParam ? { tipo: tipoParam } : {}) },
+            message: `Consultando clientes ${detectedStatus.toLowerCase()}s${tipoParam ? ` (${Array.isArray(tipoParam) ? tipoParam.join(', ') : tipoParam})` : ''}...`
+        };
     }
-    if (q.includes("suspendido") || q.includes("suspendidos") || q.includes("cortados")) {
-        return { intent: 'TOTAL_CLIENTES', parameters: { status: 'Suspendido' }, message: "Consultando clientes suspendidos..." };
-    }
-    if (q.includes("cancelado") || q.includes("cancelados") || q.includes("cancelaron")) {
-        return { intent: 'TOTAL_CLIENTES', parameters: { status: 'Cancelado' }, message: "Consultando clientes cancelados..." };
-    }
-    if (q.includes("pausado") || q.includes("pausados")) {
-        return { intent: 'TOTAL_CLIENTES', parameters: { status: 'Pausado' }, message: "Consultando clientes pausados..." };
+
+    // 15. Consultas directas por tipo de cliente sin estado explícito (ej: "Pymes", "Clientes pymes", "Residenciales")
+    if (tipoParam) {
+        return {
+            intent: 'TOTAL_CLIENTES',
+            parameters: { tipo: tipoParam, showTypeSummary: true },
+            message: `Consultando clientes ${Array.isArray(tipoParam) ? tipoParam.join(' y ') : tipoParam}...`
+        };
     }
 
     return {
@@ -1041,25 +1191,28 @@ FECHA ACTUAL: ${todayDate}
 ${dynamicContextPrompt}
 
 INTENCIONES DISPONIBLES:
-- TOTAL_CLIENTES: Conteo de clientes por estado (status: Activo, Suspendido, Pausado, Cancelado).
+- TOTAL_CLIENTES: Conteo de clientes por estado (status: Activo, Suspendido, Pausado, Cancelado) y/o tipo de cliente (tipo: PYME, RESIDENCIAL, EMPLEADO, INSTITUCIONAL). Regla clave: si el usuario pregunta "Pymes", "Clientes pymes" o "activos pymes", SIEMPRE usa TOTAL_CLIENTES con tipo: "PYME" (y status: "Activo" solo si menciona activos).
 - REACTIVADOS: Clientes reactivados de 34 (Cancelado) a 16 (Activo) desde 2026 (parameters: month, sector).
 - ANALISIS_VENTAS: Ventas anuales, unidades e ingresos (parameters: year, month).
 - COMPARAR_VENTAS: Comparación de ventas entre dos años (parameters: year, compareYear).
 - INGRESOS_RECUPERABLES: Dinero pendiente de recuperar por clientes suspendidos (oportunidad USD).
 - FUGA_CAPITAL: Dinero mensual perdido por clientes cancelados (bajas definitivas).
-- SALUD_CARTERA: Porcentaje de clientes activos al día con su servicio.
+- SALUD_CARTERA: Porcentaje de clientes activos al día con su servicio (morosidad/cartera).
+- SALUD_RED: Estado en tiempo real de la red de fibra (OLTs, ONUs en línea vs caídas, carrier, incidencias abiertas masivas y frescura del monitoreo Zabbix). No confundir con SALUD_CARTERA.
+- ADOPCION_PAGO_AUTOMATICO: Métricas de adopción de pago automático / débito afiliado por contrato (afiliados activos, % Residencial vs PYME, impacto en morosidad y bancos afiliados).
+- CONCILIACION_FRICCION_PAGOS: Conciliación bancaria y fricción de reportes en portal (pagos conocidos vs desconocidos, matched vs unmatched/sin match, reportes cancelados y logs de validación). (parameters: banco, startDate, endDate).
 - ARPU_METRICA: Ticket promedio o ingreso mensual por cliente activo.
 - CHURN_METRICA: Tasa de baja / deserción de clientes.
 - RECAUDACION_HISTORICA: Total acumulado histórico en estadísticas de Sisprot.
 - RESUMEN_KPIS: Resumen ejecutivo del panel administrativo.
 - EXPLICACION_REGLA: Diferencias conceptuales (ej: suspendido vs cancelado).
-- CUENTAS_RECAUDADORAS: Consulta de cuentas bancarias recaudadoras autorizadas de Sisprot (BNC 3732, Provincial 4588, Banplus 6895, BNC 2731 POS, Bancaribe 9957), cobros registrados y estado de saldos en tiempo real / integración API directa (parameters: startDate, endDate).
+- CUENTAS_RECAUDADORAS: Consulta GENERAL del directorio de las 5 cuentas recaudadoras de Sisprot (usar SOLO si no pregunta por un banco específico como BNC, Provincial, Bancaribe, Banplus, BDV).
 - MOVIMIENTOS_BANCARIOS: Consulta oficial de movimientos bancarios detallados (ingresos, egresos, comisiones, impuestos, flujo neto y depósitos no identificados por cuenta bancaria) (parameters: startDate, endDate).
 - PLAN_DE_BANCOS: Matriz maestra del Plan de Bancos SGF V6 (24 cuentas: 4 recaudadoras, 2 híbridas, 2 pagadoras nómina/tributos, 8 cuentas custodia divisas USD, cuentas en desincorporación).
 - CUENTAS_PAGADORAS: Cuentas dedicadas estrictamente a egresos, nómina (BNC 9469) y tributos fiscales (BDV 9572). Prohibido recibir fondos de clientes.
 - PROCEDIMIENTO_CONTABLE_BANCOS: Procedimiento oficial SGF de depósitos bancarios no identificados, los 3 momentos contables (cuenta de pasivo transitorio 2.1.04.01.004), anticipos y facturación fiscal en ERP A2.
 - DETALLE_CUENTA_BANCO: Consulta técnica de una cuenta bancaria específica por sus últimos 4 dígitos (ej: 3732, 9469, 4588, 2731, 9957, etc.) (parameters: ultimos4).
-- INGRESOS_BANCOS: Cobros reales registrados en bancos (banco, metodo, startDate, endDate, periodo). Soporta cualquier fecha, día de la semana (ej: lunes de esta semana, martes, etc.), semana, mes (este mes, meses anteriores) o año. Si el usuario no menciona un banco particular (o dice 'en los bancos' / 'en el banco'), banco debe ser null (NUNCA poner 'todos' como banco). Si menciona un día o fecha específica, establece startDate y endDate en formato YYYY-MM-DD.
+- INGRESOS_BANCOS: Cobros o ingresos reales registrados en bancos (banco, ultimos4, metodo, startDate, endDate, periodo). Si pregunta por un banco específico (ej: "cuánto ingresó ayer al BNC", "ingreso al BNC cuenta recaudadora"), SIEMPRE usa INGRESOS_BANCOS con banco: "BNC" (y ultimos4: "3732" si dice cuenta recaudadora de BNC). Si un saludo precede a la pregunta (ej: "Saludos cuánto ingresó ayer al BNC"), IGNORA el saludo y responde la pregunta. Si no menciona un banco particular, banco debe ser null.
 - INGRESOS: Dinero proyectado por planes de clientes activos.
 - SECTOR_METRICAS: Métricas de un sector o urbanismo específico (parameters: urbanismo).
 - RANKING_SECTORES: Sectores con más clientes o facturación.
@@ -1067,7 +1220,7 @@ INTENCIONES DISPONIBLES:
 - BUSCAR_CONTRATO / BUSCAR_CEDULA / BUSCAR_NOMBRE: Búsqueda de cliente específico.
 - DATA_MAESTRA: Universo total de la base de datos.
 - GENERAR_EXCEL: Descarga de archivo Excel.
-- SALUDO / AGRADECIMIENTO / UNKNOWN.`;
+- SALUDO / AGRADECIMIENTO / UNKNOWN (SOLO si el mensaje es únicamente un saludo o agradecimiento sin ninguna pregunta de datos).`;
 
         const recentHistory = history.slice(-5).map(msg => ({
             role: msg.sender === 'bot' ? 'model' : 'user',
@@ -1079,21 +1232,32 @@ INTENCIONES DISPONIBLES:
             { role: "user", parts: [{ text: query }] }
         ];
 
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                systemInstruction: { parts: [{ text: systemPrompt }] },
-                contents: contents,
-                generationConfig: {
-                    temperature: 0.1,
-                    responseMimeType: "application/json"
-                }
-            })
-        });
+        const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+        let response = null;
+        let lastStatus = null;
 
-        if (!response.ok) {
-            console.warn(`Gemini API Error (HTTP ${response.status}). Activando NLU local determinístico.`);
+        for (const modelName of geminiModels) {
+            const attempt = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    systemInstruction: { parts: [{ text: systemPrompt }] },
+                    contents: contents,
+                    generationConfig: {
+                        temperature: 0.1,
+                        responseMimeType: "application/json"
+                    }
+                })
+            });
+            if (attempt.ok) {
+                response = attempt;
+                break;
+            }
+            lastStatus = attempt.status;
+        }
+
+        if (!response) {
+            console.warn(`Gemini API Error (HTTP ${lastStatus}). Activando NLU local determinístico.`);
             return parseQueryLocally(query, history, currentPage, userName);
         }
 
@@ -1787,25 +1951,53 @@ export const processQuery = async (message, data, history = [], userName = "", c
                 }
             }
 
-            // --- LLAMADA PRINCIPAL A IA (con prioridad local determinística para Tesorería y Bancos) ---
+            // --- LLAMADA PRINCIPAL A IA (con prioridad local determinística para Tesorería, Red y Adopción/Conciliación) ---
             if (!fromClarification) {
                 const localCheck = parseQueryLocally(message, history, currentPage, userName);
-                const deterministicBankingIntents = [
+                const deterministicPriorityIntents = [
                     'PLAN_DE_BANCOS',
                     'CUENTAS_RECAUDADORAS',
                     'MOVIMIENTOS_BANCARIOS',
                     'CUENTAS_PAGADORAS',
                     'PROCEDIMIENTO_CONTABLE_BANCOS',
-                    'DETALLE_CUENTA_BANCO'
+                    'DETALLE_CUENTA_BANCO',
+                    'ADOPCION_PAGO_AUTOMATICO',
+                    'CONCILIACION_FRICCION_PAGOS',
+                    'SALUD_RED'
                 ];
 
-                if (localCheck && deterministicBankingIntents.includes(localCheck.intent)) {
+                if (localCheck && deterministicPriorityIntents.includes(localCheck.intent)) {
                     intent = localCheck.intent;
                     parameters = localCheck.parameters || {};
                 } else {
                     const openAIResult = await callOpenAI(message, history, currentPage, userName);
                     intent = openAIResult.intent;
                     parameters = openAIResult.parameters || {};
+
+                    // Guardas post-IA: evitar que saludo/unknown/omisión de filtros rompa preguntas válidas
+                    if (localCheck && localCheck.intent !== 'UNKNOWN' && localCheck.intent !== 'SALUDO') {
+                        if (intent === 'UNKNOWN' || intent === 'SALUDO' || intent === 'AGRADECIMIENTO') {
+                            intent = localCheck.intent;
+                            parameters = localCheck.parameters || {};
+                        } else if (
+                            localCheck.intent === 'INGRESOS_BANCOS' &&
+                            (intent === 'CUENTAS_RECAUDADORAS' ||
+                                (intent === 'INGRESOS_BANCOS' && ((!parameters?.banco && localCheck.parameters?.banco) || (!parameters?.ultimos4 && localCheck.parameters?.ultimos4))))
+                        ) {
+                            intent = 'INGRESOS_BANCOS';
+                            parameters = {
+                                ...parameters,
+                                ...localCheck.parameters,
+                                banco: localCheck.parameters?.banco || parameters?.banco,
+                                ultimos4: localCheck.parameters?.ultimos4 || parameters?.ultimos4
+                            };
+                        } else if (localCheck.parameters?.tipo && !parameters?.tipo) {
+                            parameters.tipo = localCheck.parameters.tipo;
+                            if (localCheck.parameters.status && !parameters.status) {
+                                parameters.status = localCheck.parameters.status;
+                            }
+                        }
+                    }
                 }
 
                 // Sanitización
@@ -1838,7 +2030,8 @@ export const processQuery = async (message, data, history = [], userName = "", c
         const contractRequiredIntents = [
             'TOTAL_CLIENTES', 'ESTADOS', 'TIPOS_CLIENTE', 'INGRESOS',
             'SECTOR_METRICAS', 'AMBOS_METRICAS', 'RANKING_SECTORES', 'PLANES',
-            'BUSCAR_CONTRATO', 'BUSCAR_CEDULA', 'BUSCAR_NOMBRE', 'GENERAR_EXCEL'
+            'BUSCAR_CONTRATO', 'BUSCAR_CEDULA', 'BUSCAR_NOMBRE', 'GENERAR_EXCEL',
+            'ADOPCION_PAGO_AUTOMATICO'
         ];
         if ((!clientes || clientes.length === 0) && contractRequiredIntents.includes(intent)) {
             return {
@@ -1936,12 +2129,19 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         statsArray.push({ label: "🔵 Pausados", value: counts.Pausado, color: "#3498db" });
                     }
 
+                    const tipoHeader = parameters?.tipo
+                        ? `del segmento **${Array.isArray(parameters.tipo) ? parameters.tipo.join(', ') : parameters.tipo}**`
+                        : `en la consulta (${appliedFiltersText.join(", ") || "General"})`;
+                    const cardTitleTipo = parameters?.tipo
+                        ? `Clientes ${Array.isArray(parameters.tipo) ? parameters.tipo.join(' / ') : parameters.tipo}`
+                        : `Clientes: ${appliedFiltersText.join(" | ") || "General"}`;
+
                     return {
-                        text: `Claro ${userName}, en la zona consultada (${appliedFiltersText.join(", ") || "General"}) he encontrado un total de **${filteredClientes.length}** clientes, de los cuales **${activeCount}** están activos.\n\nAquí tienes el desglose completo de estatus:`,
+                        text: `Claro ${userName}, ${tipoHeader} he encontrado un total de **${filteredClientes.length}** clientes, de los cuales **${activeCount}** están activos.\n\nAquí tienes el desglose completo de estatus:`,
                         isCard: true,
                         cardData: {
                             periodPreference: isTodayQuery ? "Hoy" : yesterdayLabel,
-                            title: `Clientes: ${appliedFiltersText.join(" | ") || "General"}`,
+                            title: cardTitleTipo,
                             value: filteredClientes.length,
                             subtitle: "Clientes totales (todos los estatus)",
                             color: "#3498db",
@@ -3626,13 +3826,23 @@ export const processQuery = async (message, data, history = [], userName = "", c
                     const invalidBankKeywords = ['todos', 'todo', 'all', 'bancos', 'banco', 'general', 'cualquiera', 'ninguno', 'total'];
                     const bankFilter = (!rawBank || invalidBankKeywords.includes(normalizeText(String(rawBank)).toLowerCase().trim())) ? null : rawBank;
                     const methodFilter = parameters?.metodo || parameters?.method || null;
-                    
+                    const accountLast4 = parameters?.ultimos4 ? String(parameters.ultimos4) : null;
+
                     // Parser universal de fechas en español
                     const parsedDates = parseSpanishDateRange(message, parameters);
                     const startDate = parsedDates.startDate;
                     const endDate = parsedDates.endDate;
 
-                    const { payments, startDate: sDate, endDate: eDate } = await fetchBankPayments(bankFilter, methodFilter, startDate, endDate);
+                    const paymentsPromise = fetchBankPayments(bankFilter, methodFilter, startDate, endDate);
+                    const accountMovPromise = accountLast4
+                        ? fetchBankAccountMovements({ last4: accountLast4, startDate, endDate })
+                        : Promise.resolve(null);
+
+                    const [paymentsSettled, accountMovSettled] = await Promise.allSettled([paymentsPromise, accountMovPromise]);
+                    if (paymentsSettled.status === 'rejected') throw paymentsSettled.reason;
+
+                    const { payments, startDate: sDate, endDate: eDate } = paymentsSettled.value;
+                    const accountMovements = accountMovSettled.status === 'fulfilled' ? accountMovSettled.value : null;
 
                     const formatOptions = { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' };
                     const startLabel = new Date(sDate + 'T12:00:00').toLocaleDateString('es-VE', formatOptions);
@@ -3649,13 +3859,42 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         labelFecha = `desde el **${startLabel}** hasta el **${endLabel}**`;
                     }
 
-                    const targetBankName = bankFilter ? bankFilter.toUpperCase() : "TODOS LOS BANCOS";
+                    const targetBankName = bankFilter
+                        ? (accountLast4 ? `${bankFilter.toUpperCase()} (Cuenta ...${accountLast4})` : bankFilter.toUpperCase())
+                        : "TODOS LOS BANCOS";
 
-                    if (payments.length === 0) {
+                    const hasMovementsOnly = payments.length === 0 && accountMovements && accountMovements.count > 0;
+                    if (payments.length === 0 && !hasMovementsOnly) {
                         let filtroMsg = bankFilter ? ` para **${targetBankName}**` : '';
                         return {
                             text: `Revisé el sistema de cobros ${userName} y no encontré pagos registrados ${labelFecha}${filtroMsg}.\n\n¿Deseas que consulte otro banco o rango de fecha?`,
                             isCard: false
+                        };
+                    }
+
+                    if (hasMovementsOnly) {
+                        const movUsd = accountMovements.totalUsd || 0;
+                        const movBs = accountMovements.totalBs || 0;
+                        const montoMovLabel = movUsd > 0
+                            ? `**$${formatUSD(movUsd)} USD** | **Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`
+                            : `**Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`;
+                        const movStats = [];
+                        if (movUsd > 0) movStats.push({ label: '💰 Ingresos (USD)', value: `$${formatUSD(movUsd)}`, color: '#2ecc71' });
+                        movStats.push({ label: '🇻🇪 Monto (Bs)', value: `Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, color: '#3498db' });
+                        movStats.push({ label: '📊 Movimientos', value: `${accountMovements.count} ops.`, color: '#f39c12' });
+
+                        return {
+                            text: `**${userName}**, aquí tienes los ingresos reales registrados en movimientos bancarios para **${targetBankName}** ${labelFecha}:\n\n` +
+                                `- 💰 **Total Ingresos Cuenta ...${accountLast4}:** ${montoMovLabel}\n` +
+                                `- 🧾 **Operaciones acreditadas:** **${accountMovements.count} movimientos**`,
+                            isCard: true,
+                            cardData: {
+                                title: `💳 Ingresos ${targetBankName}`,
+                                value: movUsd > 0 ? `$${formatUSD(movUsd)} USD` : `Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+                                subtitle: `${targetBankName} · ${labelFecha.replace(/\*\*/g, '')}`,
+                                color: '#2ecc71',
+                                stats: movStats
+                            }
                         };
                     }
 
@@ -3774,6 +4013,17 @@ export const processQuery = async (message, data, history = [], userName = "", c
                         responseText = `**${userName}**, aquí tienes el balance de cobranza en **${targetBankName}** ${labelFecha}:\n${desglose}\n\n📉 **Balance Final:**\n- 💰 **Recaudado Total:** **$${formatUSD(totalUsd)} USD** | Bs ${totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })}\n- 🧾 **Total de Operaciones:** **${totalPagos} pagos registrados**`;
                     }
 
+                    if (accountLast4 && accountMovements) {
+                        const movUsd = accountMovements.totalUsd || 0;
+                        const movBs = accountMovements.totalBs || 0;
+                        const movTotalFmt = movUsd > 0
+                            ? `**$${formatUSD(movUsd)} USD** | **Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`
+                            : `**Bs ${movBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`;
+                        responseText += `\n\n🏦 **Detalle específico Cuenta ...${accountLast4} (Movimientos Bancarios):**\n` +
+                            `- Ingresos acreditados en cuenta **...${accountLast4}**: ${movTotalFmt} (${accountMovements.count} movimientos).\n` +
+                            `- *Nota:* El bloque superior de \`payment_company\` consolida todos los cobros de la entidad bancaria (${bankFilter ? bankFilter.toUpperCase() : 'Banco'}), mientras que movimientos bancarios discrimina la cuenta **...${accountLast4}**.`;
+                    }
+
                     // --- Stats para la tarjeta visual ---
                     const stats = [
                         { label: '💰 Monto Recaudado (USD)', value: `$${formatUSD(totalUsd)}`, color: '#2ecc71' },
@@ -3797,6 +4047,198 @@ export const processQuery = async (message, data, history = [], userName = "", c
                     console.error('Error INGRESOS_BANCOS:', bankErr);
                     return {
                         text: `Lo siento ${userName}, ocurrió un error al consultar los cobros: *${bankErr.message}*.`,
+                        isCard: false
+                    };
+                }
+            }
+
+            case 'ADOPCION_PAGO_AUTOMATICO': {
+                try {
+                    const data = await fetchAutoPayAdoptionMetrics(clientes);
+                    const topBancos = data.porBanco.slice(0, 4)
+                        .map(([banco, count]) => `- **${banco}**: ${count} afiliaciones`).join('\n');
+                    const topMetodos = data.porMetodo.slice(0, 4)
+                        .map(([metodo, count]) => `- **${metodo}**: ${count}`).join('\n');
+
+                    const comp = data.morosidadComparativa;
+                    const msgText = `**${userName}**, aquí tienes el indicador de **Adopción de Pago Automático** (fuente: Taurus \`clients/payment_methods\`):\n\n` +
+                        `💳 **Cobertura sobre Cartera Activa:**\n` +
+                        `- **Afiliaciones activas totales:** **${data.afiliacionesActivas}** (${data.contratosUnicosAfiliados} contratos únicos)\n` +
+                        `- **Contratos activos con débito afiliado:** **${data.activosConAfiliacion}** de **${data.carteraActivaComercial}** (**${data.porcentajeAdopcionActivos}%** de adopción)\n\n` +
+                        `🏢 **Adopción por Segmento:**\n` +
+                        `- **Residencial:** **${data.residencial.afiliados}** / ${data.residencial.activos} activos (**${data.residencial.porcentaje}%**)\n` +
+                        `- **PYME:** **${data.pyme.afiliados}** / ${data.pyme.activos} activos (**${data.pyme.porcentaje}%**)\n\n` +
+                        `📉 **Impacto en Morosidad / Suspensión:**\n` +
+                        `- Tasa de suspensión en **afiliados**: **${comp.tasaSuspensionAfiliados}%** (${comp.suspendidosAfiliados} suspendidos)\n` +
+                        `- Tasa de suspensión en **no afiliados**: **${comp.tasaSuspensionSinAfiliar}%** (${comp.suspendidosSinAfiliar} suspendidos)\n\n` +
+                        (topBancos ? `🏦 **Top Bancos Afiliados:**\n${topBancos}\n\n` : '') +
+                        (topMetodos ? `⚙️ **Métodos:**\n${topMetodos}` : '');
+
+                    return {
+                        text: msgText.trim(),
+                        isCard: true,
+                        cardData: {
+                            title: '💳 Adopción de Pago Automático',
+                            value: `${data.porcentajeAdopcionActivos}%`,
+                            subtitle: `${data.activosConAfiliacion} de ${data.carteraActivaComercial} contratos activos afiliados`,
+                            color: '#10b981',
+                            stats: [
+                                { label: 'Contratos Afiliados', value: data.activosConAfiliacion, color: '#10b981' },
+                                { label: 'Adopción PYME', value: `${data.pyme.porcentaje}%`, color: '#3b82f6' },
+                                { label: 'Adopción Residencial', value: `${data.residencial.porcentaje}%`, color: '#06b6d4' },
+                                { label: 'Susp. Afiliados vs Sin Afil.', value: `${comp.tasaSuspensionAfiliados}% vs ${comp.tasaSuspensionSinAfiliar}%`, color: '#f59e0b' }
+                            ]
+                        }
+                    };
+                } catch (err) {
+                    console.error('Error ADOPCION_PAGO_AUTOMATICO:', err);
+                    return {
+                        text: `Lo siento ${userName}, ocurrió un error al consultar la adopción de pago automático: *${err.message}*.`,
+                        isCard: false
+                    };
+                }
+            }
+
+            case 'CONCILIACION_FRICCION_PAGOS': {
+                try {
+                    const parsedDates = parseSpanishDateRange(message, parameters);
+                    let sDate = parsedDates.startDate;
+                    let eDate = parsedDates.endDate;
+                    if (!parsedDates.isExplicit && !parameters?.startDate) {
+                        const nowLocal = new Date();
+                        sDate = new Date(nowLocal.getFullYear(), nowLocal.getMonth(), 1).toLocaleDateString('en-CA');
+                        eDate = nowLocal.toLocaleDateString('en-CA');
+                    }
+
+                    const data = await fetchPaymentReconciliationMetrics({
+                        startDate: sDate,
+                        endDate: eDate,
+                        bank: parameters?.banco || null
+                    });
+
+                    const c = data.conciliacion;
+                    const r = data.reportesPortal;
+                    const bancosDetalle = data.porBanco.slice(0, 5).map(([banco, d]) =>
+                        `- **${banco}**: ${d.total} pagos ($${formatUSD(d.usd)}) | ✅ ${d.matched} match · ⚠️ ${d.unmatched} sin match ($${formatUSD(d.unmatchedUsd)})`
+                    ).join('\n');
+
+                    const eventLabels = {
+                        payment: '✅ Pago procesado (payment)',
+                        not_found: '🔎 No encontrado en banco (not_found)',
+                        definitely_not_found: '❌ Definitivo no encontrado',
+                        debit_failed: '💳 Débito fallido (debit_failed)',
+                        canceled: '🚫 Reporte cancelado (canceled)',
+                        used: '♻️ Referencia ya usada (used)',
+                        error: '⚠️ Error de validación (error)'
+                    };
+                    const eventosDetalle = Object.entries(r.porEvento)
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 6)
+                        .map(([ev, cnt]) => `- **${eventLabels[ev] || ev}**: ${cnt}`).join('\n');
+
+                    const scopeLabel = data.bankFilter ? ` en **${data.bankFilter.toUpperCase()}**` : '';
+                    const msgText = `**${userName}**, análisis de **Conciliación y Fricción de Pagos** (${data.startDate} al ${data.endDate}${scopeLabel}):\n\n` +
+                        `🏦 **Conciliación Bancaria (\`payment_company\`):**\n` +
+                        `- **Total movimientos analizados:** **${data.totalPagos}** ($${formatUSD(data.totalUsd)} USD | Bs ${data.totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })})\n` +
+                        `- **Tasa de Match automático:** **${c.tasaMatch}%** (${c.matchedCount} matched por $${formatUSD(c.matchedUsd)})\n` +
+                        `- **Sin Match (pendiente por conciliar):** **${c.unmatchedCount}** operaciones (**$${formatUSD(c.unmatchedUsd)} USD**)\n` +
+                        `- **Conocidos vs Desconocidos:** ${data.conocidos.count} conocidos ($${formatUSD(data.conocidos.usd)}) | ${data.desconocidos.count} desconocidos ($${formatUSD(data.desconocidos.usd)})\n\n` +
+                        (bancosDetalle ? `📊 **Por Banco:**\n${bancosDetalle}\n\n` : '') +
+                        `🧾 **Fricción en Reportes del Portal (\`validation/logs\`):**\n` +
+                        `- **Intentos evaluados en el período:** ${r.muestraAnalizada}${r.truncado ? ` (de ${r.totalLogs} totales)` : ''}\n` +
+                        `- **Tasa de fricción / fallos:** **${r.tasaFriccion}%** (${r.friccionTotal} intentos con falla, cancelación o referencia no encontrada)\n` +
+                        (eventosDetalle ? `\n${eventosDetalle}` : '');
+
+                    return {
+                        text: msgText.trim(),
+                        isCard: true,
+                        cardData: {
+                            title: '⚖️ Conciliación y Fricción de Pagos',
+                            value: `${c.tasaMatch}% Match`,
+                            subtitle: `${data.startDate} al ${data.endDate} · ${data.totalPagos} cobros analizados`,
+                            color: c.tasaMatch >= 85 ? '#2ecc71' : '#f59e0b',
+                            stats: [
+                                { label: 'Cobros Sin Match', value: `${c.unmatchedCount} ($${formatUSD(c.unmatchedUsd)})`, color: '#e74c3c' },
+                                { label: 'Pagos Desconocidos', value: `${data.desconocidos.count} ($${formatUSD(data.desconocidos.usd)})`, color: '#f59e0b' },
+                                { label: 'Fricción Portal', value: `${r.tasaFriccion}% (${r.friccionTotal})`, color: '#9b59b6' },
+                                { label: 'Total Cobros USD', value: `$${formatUSD(data.totalUsd)}`, color: '#2ecc71' }
+                            ]
+                        }
+                    };
+                } catch (err) {
+                    console.error('Error CONCILIACION_FRICCION_PAGOS:', err);
+                    return {
+                        text: `Lo siento ${userName}, ocurrió un error al consultar conciliación y fricción de pagos: *${err.message}*.`,
+                        isCard: false
+                    };
+                }
+            }
+
+            case 'SALUD_RED': {
+                try {
+                    const data = await fetchNetworkHealthMetrics();
+                    const est = data.estado || {};
+                    const sal = data.salud || {};
+                    const inc = data.incidencias || {};
+
+                    const oltsTexto = Array.isArray(est.olts) && est.olts.length > 0
+                        ? est.olts.map(o => {
+                            const name = o.olt || o.nombre || 'OLT';
+                            const enLinea = o.en_linea ?? o.online ?? 0;
+                            const total = o.onus_total ?? o.total ?? o.total_onus ?? 0;
+                            const caidas = o.caidas ?? Math.max(0, total - enLinea);
+                            const pct = total > 0 ? ((enLinea / total) * 100).toFixed(1) : '0.0';
+                            return `- **${name}**: 🟢 ${enLinea}/${total} en línea (${pct}%) · 🔴 ${caidas} caídas`;
+                        }).join('\n')
+                        : '- Sin detalle por OLT reportado en este ciclo.';
+
+                    const incLista = Array.isArray(inc.lista) && inc.lista.length > 0
+                        ? inc.lista.slice(0, 5).map(it =>
+                            `- **${it.codigo || it.id || 'INC'}** (${it.tipo || 'incidencia'}): ${it.titulo || it.descripcion || it.detalle || it.olt || 'En curso'}${it.zona ? ` [${it.zona}]` : ''}${it.clientes_afectados ? ` — **${it.clientes_afectados} clientes**` : ''}`
+                        ).join('\n')
+                        : '- ✅ Ninguna incidencia masiva abierta en este momento.';
+
+                    const desactualizadoBadge = sal.desactualizado
+                        ? `⚠️ **Monitor desactualizado** (último ciclo hace ${sal.segundos_desde_ultimo_ciclo ?? 'N/A'}s)`
+                        : `✅ **Monitor al día** (hace ${sal.segundos_desde_ultimo_ciclo ?? 0}s)`;
+
+                    const carrierLabel = Array.isArray(est.carrier)
+                        ? est.carrier.map(c => `${c.nombre}: ${String(c.estado || '').toLowerCase() === 'ok' ? '🟢 OK' : `🔴 ${c.estado || 'FALLA'}`}`).join(' | ')
+                        : String(est.carrier || 'Operativo').toUpperCase();
+                    const carrierIcon = est.carrier_todo_caido ? '🔴 CAÍDO' : carrierLabel;
+                    const carrierShort = Array.isArray(est.carrier)
+                        ? (est.carrier_todo_caido ? 'CAÍDO' : est.carrier.every(c => String(c.estado || '').toLowerCase() === 'ok') ? 'OPERATIVO' : 'DEGRADADO')
+                        : String(est.carrier || 'OK').toUpperCase();
+
+                    const msgText = `**${userName}**, aquí tienes el estado en tiempo real de la **Salud General de Red**:\n\n` +
+                        `🌐 **Resumen Global de Conectividad:**\n` +
+                        `- **Carrier Principal:** ${carrierIcon}\n` +
+                        `- **ONUs en línea:** **${est.total_en_linea} / ${est.total_onus}** (**${est.porcentaje_en_linea}%**) · **Caídas:** ${est.total_caidas}\n` +
+                        `- **Motor Zabbix:** ${desactualizadoBadge}\n` +
+                        `- **Incidencias activas:** **${est.incidencias_abiertas}** (${est.clientes_afectados} clientes afectados) · **Mantenimientos:** ${est.mantenimientos_activos}\n\n` +
+                        `🖥️ **Detalle por OLT:**\n${oltsTexto}\n\n` +
+                        `🚨 **Incidencias Abiertas Recientes:**\n${incLista}`;
+
+                    return {
+                        text: msgText.trim(),
+                        isCard: true,
+                        cardData: {
+                            title: '📡 Salud General de Red',
+                            value: `${est.porcentaje_en_linea}% En Línea`,
+                            subtitle: `${est.total_en_linea} / ${est.total_onus} ONUs · Carrier: ${carrierShort}`,
+                            color: est.carrier_todo_caido || est.porcentaje_en_linea < 85 ? '#e74c3c' : '#2ecc71',
+                            stats: [
+                                { label: 'ONUs En Línea', value: `${est.total_en_linea}/${est.total_onus}`, color: '#2ecc71' },
+                                { label: 'ONUs Caídas', value: est.total_caidas, color: '#e74c3c' },
+                                { label: 'Incidencias Abiertas', value: est.incidencias_abiertas, color: '#f59e0b' },
+                                { label: 'Último Ciclo Zabbix', value: `${sal.segundos_desde_ultimo_ciclo ?? 'N/A'}s`, color: sal.desactualizado ? '#e74c3c' : '#3b82f6' }
+                            ]
+                        }
+                    };
+                } catch (err) {
+                    console.error('Error SALUD_RED:', err);
+                    return {
+                        text: `Lo siento ${userName}, no pude consultar el monitoreo de red en este momento: *${err.message}*.`,
                         isCard: false
                     };
                 }
